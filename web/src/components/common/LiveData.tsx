@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '../../lib/supabase'
 import type { RoleKey } from '../../types/navigation'
+import { withTimeout } from './edge-function-utils'
 
 import type { LiveSource } from './role-data'
+
+const LIVE_QUERY_TIMEOUT_MS = 12_000
 
 interface MetricSource { label: string; table: string; status?: string; reason?: string }
 
@@ -72,10 +75,14 @@ export function LiveMetrics({ role, refreshToken = 0 }: { role: RoleKey; refresh
       try {
         const next = await Promise.all(metricTables[role].map(async (item) => {
           if (item.reason) return { label: item.label, value: null, reason: item.reason }
-          let query = client.from(item.table).select('id', { count: 'exact', head: true })
-          if (item.status) query = query.eq('status', item.status)
-          const result = await query
-          return { label: item.label, value: result.error ? null : result.count ?? 0, reason: result.error?.message }
+          try {
+            let query = client.from(item.table).select('id', { count: 'exact', head: true })
+            if (item.status) query = query.eq('status', item.status)
+            const result = await withTimeout(query, LIVE_QUERY_TIMEOUT_MS, 'Metrics query timed out.')
+            return { label: item.label, value: result.error ? null : result.count ?? 0, reason: result.error?.message }
+          } catch (itemError) {
+            return { label: item.label, value: null, reason: itemError instanceof Error ? itemError.message : 'Metrics query unavailable.' }
+          }
         }))
         if (active) setValues(next)
       } catch (error) {
@@ -107,47 +114,97 @@ export function LiveRecords({
 }) {
   const [results, setResults] = useState<Array<{ source: LiveSource; rows: Record<string, unknown>[]; error?: string; loading: boolean }>>([])
   const [refreshKey, setRefreshKey] = useState(0)
+  const onRowsLoadedRef = useRef(onRowsLoaded)
+  const hasLoadedRef = useRef(false)
+  const requestSeqRef = useRef(0)
+  const uniqueItems = useMemo(() => {
+    const seen = new Set<string>()
+    return items.filter((source) => {
+      const key = `${source.table}:${source.title}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }, [items])
+
+  useEffect(() => {
+    onRowsLoadedRef.current = onRowsLoaded
+  }, [onRowsLoaded])
+  useEffect(() => {
+    hasLoadedRef.current = false
+  }, [uniqueItems])
   useEffect(() => {
     let active = true
+    const requestSeq = ++requestSeqRef.current
+    if (!uniqueItems.length) {
+      return () => { active = false }
+    }
     const load = async () => {
       const client = supabase
       if (!client) {
-        if (active) {
-          setResults(items.map((source) => ({ source, rows: [], error: 'Supabase is not configured.', loading: false })))
-          onRowsLoaded?.({})
+        if (active && requestSeq === requestSeqRef.current) {
+          setResults(uniqueItems.map((source) => ({ source, rows: [], error: 'Supabase is not configured.', loading: false })))
+          onRowsLoadedRef.current?.({})
         }
         return
       }
-      if (active) setResults(items.map((source) => ({ source, rows: [], loading: true })))
+      if (active && requestSeq === requestSeqRef.current) {
+        setResults((current) => {
+          if (!hasLoadedRef.current || current.length !== uniqueItems.length) {
+            return uniqueItems.map((source) => ({ source, rows: [], loading: true }))
+          }
+          return current.map((entry) => ({ ...entry, loading: true }))
+        })
+      }
       try {
-        const next = await Promise.all(items.map(async (source) => {
-          let query = client.from(source.table).select(source.columns)
-          if (source.orderBy) query = query.order(source.orderBy.column, { ascending: source.orderBy.ascending ?? false })
-          const { data, error } = await query.limit(25)
-          return { source, rows: (data ?? []) as unknown as Record<string, unknown>[], error: error?.message, loading: false }
+        const next = await Promise.all(uniqueItems.map(async (source) => {
+          try {
+            let query = client.from(source.table).select(source.columns)
+            if (source.orderBy) query = query.order(source.orderBy.column, { ascending: source.orderBy.ascending ?? false })
+            const { data, error } = await withTimeout(
+              query.limit(25),
+              LIVE_QUERY_TIMEOUT_MS,
+              `Loading ${source.title} timed out.`,
+            )
+            return { source, rows: (data ?? []) as unknown as Record<string, unknown>[], error: error?.message, loading: false }
+          } catch (sourceError) {
+            return {
+              source,
+              rows: [],
+              error: sourceError instanceof Error ? sourceError.message : 'Authorized records could not be loaded.',
+              loading: false,
+            }
+          }
         }))
-        if (active) {
+        if (active && requestSeq === requestSeqRef.current) {
+          hasLoadedRef.current = true
           setResults(next)
-          if (onRowsLoaded) {
+          if (onRowsLoadedRef.current) {
             const grouped: Record<string, Record<string, unknown>[]> = {}
             for (const entry of next) {
               if (!entry.error) grouped[entry.source.table] = entry.rows
             }
-            onRowsLoaded(grouped)
+            onRowsLoadedRef.current(grouped)
           }
         }
       } catch (error) {
-        if (active) setResults(items.map((source) => ({ source, rows: [], error: error instanceof Error ? error.message : 'Authorized records could not be loaded.', loading: false })))
+        if (active && requestSeq === requestSeqRef.current) {
+          setResults(uniqueItems.map((source) => ({ source, rows: [], error: error instanceof Error ? error.message : 'Authorized records could not be loaded.', loading: false })))
+        }
+      } finally {
+        if (active && requestSeq === requestSeqRef.current) {
+          setResults((current) => (current.some((entry) => entry.loading) ? current.map((entry) => ({ ...entry, loading: false })) : current))
+        }
       }
     }
     void load()
     return () => { active = false }
-  }, [items, refreshKey, refreshToken, onRowsLoaded])
-  if (!items.length) return <div className='desk-empty'><strong>No live read endpoint</strong><p>This module has no approved client-readable source. Demo mode is isolated from Supabase.</p></div>
+  }, [uniqueItems, refreshKey, refreshToken])
+  if (!uniqueItems.length) return <div className='desk-empty'><strong>No live read endpoint</strong><p>This module has no approved client-readable source. Demo mode is isolated from Supabase.</p></div>
   return <div className='desk-record-stack'>{results.map((result) =>
     <section className='desk-panel' key={`${result.source.table}:${result.source.title}`}>
-      <div className='desk-panel-head'><div><h2>{result.source.title}</h2><p>Authenticated query · PostgreSQL RLS applies</p></div><div className='desk-panel-tools'><button type='button' className='desk-refresh' onClick={() => setRefreshKey((key) => key + 1)}>Refresh</button><span className='desk-status'>{result.loading ? 'loading' : result.error ? 'unavailable' : String(result.rows.length) + ' rows'}</span></div></div>
-      {result.loading ? <p className='desk-muted'>Loading records…</p> : result.error ? <div className='desk-inline-error'><strong>Data unavailable</strong><span>{result.error}. Confirm migration deployment and role read permissions.</span></div> : result.rows.length === 0 ? <div className='desk-empty'><strong>No visible records</strong><p>RLS returned no records for this account. This does not mean no district records exist.</p></div> : <div className='desk-table-wrap'><table><thead><tr>{onSelectRow && <th>Action</th>}{Object.keys(result.rows[0]).map((column) => <th key={column}>{column.replaceAll('_', ' ')}</th>)}</tr></thead><tbody>{result.rows.map((row, index) => {
+      <div className='desk-panel-head'><div><h2>{result.source.title}</h2><p>Authenticated query · PostgreSQL RLS applies</p></div><div className='desk-panel-tools'><button type='button' className='desk-refresh' onClick={() => setRefreshKey((key) => key + 1)}>Refresh</button><span className='desk-status'>{result.loading ? (result.rows.length ? 'refreshing' : 'loading') : result.error ? 'unavailable' : String(result.rows.length) + ' rows'}</span></div></div>
+      {result.loading && result.rows.length === 0 ? <p className='desk-muted'>Loading records…</p> : result.error ? <div className='desk-inline-error'><strong>Data unavailable</strong><span>{result.error}. Confirm migration deployment and role read permissions.</span><button type='button' className='desk-refresh' onClick={() => setRefreshKey((key) => key + 1)}>Retry</button></div> : result.rows.length === 0 ? <div className='desk-empty'><strong>No visible records</strong><p>RLS returned no records for this account. This does not mean no district records exist.</p></div> : <div className='desk-table-wrap'><table><thead><tr>{onSelectRow && <th>Action</th>}{Object.keys(result.rows[0]).map((column) => <th key={column}>{column.replaceAll('_', ' ')}</th>)}</tr></thead><tbody>{result.rows.map((row, index) => {
         const rowId = typeof row.id === 'string' ? row.id : ''
         const isSelected = Boolean(selectedId && rowId && selectedId === rowId)
         return <tr key={rowId || index} className={isSelected ? 'desk-row-selected' : undefined}>

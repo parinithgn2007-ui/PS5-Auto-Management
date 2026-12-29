@@ -43,11 +43,14 @@ export function useDriverGpsPublisher({
     const client = supabase
 
     let active = true
+    let pushInFlight = false
     const intervalMs = activeRide ? 10_000 : 30_000
 
     const pushPresence = async (latitude: number, longitude: number, force = false) => {
+      if (pushInFlight) return
       const now = Date.now()
       if (!force && now - lastSentMsRef.current < intervalMs - 1000) return
+      pushInFlight = true
       lastSentMsRef.current = now
       try {
         const result = await invokeAuthenticatedEdgeFunction(client, 'driver-vehicle-admin', {
@@ -83,6 +86,8 @@ export function useDriverGpsPublisher({
           status: 'error',
           errorMessage: err instanceof Error ? err.message : 'Network error updating GPS presence.',
         }))
+      } finally {
+        pushInFlight = false
       }
     }
 

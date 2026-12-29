@@ -120,6 +120,19 @@ function WorkflowActions({
   const [issuedQrToken, setIssuedQrToken] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [bookingRequestKey, setBookingRequestKey] = useState(createClientUuid)
+  const [runGate] = useState(() => {
+    let active = false
+    return {
+      tryAcquire: () => {
+        if (active) return false
+        active = true
+        return true
+      },
+      release: () => {
+        active = false
+      },
+    }
+  })
   const field = (name: string) => fields[name] || ''
 
   const submit = (functionName: string, body: Record<string, unknown>, required: string[], uuidFields: string[] = [], afterSuccess?: () => void) => {
@@ -132,12 +145,18 @@ function WorkflowActions({
 
   const run = async (functionName: string, body: Record<string, unknown>, afterSuccess?: () => void) => {
     if (!supabase) { setMessage('Supabase configuration is unavailable.'); return }
+    if (!runGate.tryAcquire()) return
     setBusy(true)
     setMessage('')
     try {
-      const result = await invokeAuthenticatedEdgeFunction(supabase, functionName, body)
+      const result = await invokeAuthenticatedEdgeFunction(supabase, functionName, body, {
+        timeoutMs: functionName === 'ride-booking' ? 25_000 : 20_000,
+      })
       if (result.error) {
         if (result.sessionExpired) setDriverGpsEnabled(false)
+        if (functionName === 'ride-booking' && /idempotency key was already used/i.test(result.errorMessage ?? '')) {
+          setBookingRequestKey(createClientUuid())
+        }
         setMessage('Request did not complete: ' + (result.errorMessage || 'Operation failed.'))
         return
       }
@@ -151,7 +170,10 @@ function WorkflowActions({
       afterSuccess?.()
     } catch (error) {
       setMessage('Request did not complete: ' + await extractEdgeFunctionError(error))
-    } finally { setBusy(false) }
+    } finally {
+      runGate.release()
+      setBusy(false)
+    }
   }
 
   const fillCoordinatesFromStand = (prefix: 'pickup' | 'dropoff', standId: string) => {
@@ -513,16 +535,32 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
   const effectiveMode = preview ? 'demo' : mode
   const [recordsVersion, setRecordsVersion] = useState(0)
   const [fieldsByScope, setFieldsByScope] = useState<Record<string, Record<string, string>>>({})
-  const [selectedRowId, setSelectedRowId] = useState<string>('')
-  const [selectedTable, setSelectedTable] = useState<string>('')
-  const [selectedRow, setSelectedRow] = useState<Record<string, unknown> | null>(null)
-  const [loadedRows, setLoadedRows] = useState<Record<string, Record<string, unknown>[]>>({})
+  const [selectionByScope, setSelectionByScope] = useState<{ scope: string; id: string; table: string; row: Record<string, unknown> | null }>({
+    scope: '',
+    id: '',
+    table: '',
+    row: null,
+  })
+  const [loadedRowsByScope, setLoadedRowsByScope] = useState<{ scope: string; rows: Record<string, Record<string, unknown>[]> }>({
+    scope: '',
+    rows: {},
+  })
   const [pickTarget, setPickTarget] = useState<'pickup' | 'dropoff' | null>(null)
   const [driverGpsEnabled, setDriverGpsEnabled] = useState(false)
   const [driverGpsNotice, setDriverGpsNotice] = useState('')
   const [assignedDriverLoc, setAssignedDriverLoc] = useState<{ bookingId: string; lat: number; lon: number; observedAt?: string } | null>(null)
 
   const scopeKey = `${role}:${section}`
+  const selectedRowId = selectionByScope.scope === scopeKey ? selectionByScope.id : ''
+  const selectedTable = selectionByScope.scope === scopeKey ? selectionByScope.table : ''
+  const selectedRow = selectionByScope.scope === scopeKey ? selectionByScope.row : null
+  const loadedRows = useMemo(
+    () => (loadedRowsByScope.scope === scopeKey ? loadedRowsByScope.rows : {}),
+    [loadedRowsByScope, scopeKey],
+  )
+  const handleRowsLoaded = useCallback((rows: Record<string, Record<string, unknown>[]>) => {
+    setLoadedRowsByScope({ scope: scopeKey, rows })
+  }, [scopeKey])
   const fields = useMemo(() => fieldsByScope[scopeKey] ?? {}, [fieldsByScope, scopeKey])
 
   const triggerRefresh = useCallback(() => {
@@ -587,34 +625,39 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     return bookings.find((entry) => entry.id === fields.bookingId) ?? bookings[0]
   }, [role, section, loadedRows, fields.bookingId])
 
+  const activeBookingId = typeof activeBookingForStepper?.id === 'string' ? activeBookingForStepper.id : ''
+  const activeBookingStatus = typeof activeBookingForStepper?.status === 'string' ? activeBookingForStepper.status : ''
+
   useEffect(() => {
     if (effectiveMode !== 'live' || role !== 'passenger' || section !== 'bookings' || !supabase) return
-    const booking = activeBookingForStepper
-    const bookingId = typeof booking?.id === 'string' ? booking.id : ''
-    const status = typeof booking?.status === 'string' ? booking.status : ''
-    if (!bookingId || (status !== 'confirmed' && status !== 'in_progress')) return
+    if (!activeBookingId || (activeBookingStatus !== 'confirmed' && activeBookingStatus !== 'in_progress')) return
     const client = supabase
     let active = true
+    let inFlight = false
     const fetchDriverLocation = async () => {
+      if (inFlight) return
+      inFlight = true
       try {
         const result = await invokeAuthenticatedEdgeFunction(client, 'ride-workflow', {
           action: 'get_assigned_driver_location',
-          bookingId,
+          bookingId: activeBookingId,
         })
         if (!active || result.error) return
         const data = result.data
         const loc = (data as { location?: { latitude?: number; longitude?: number; observedAt?: string } | null } | null)?.location
         if (loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
-          setAssignedDriverLoc({ bookingId, lat: loc.latitude, lon: loc.longitude, observedAt: loc.observedAt })
+          setAssignedDriverLoc({ bookingId: activeBookingId, lat: loc.latitude, lon: loc.longitude, observedAt: loc.observedAt })
         }
       } catch {
         // Ignore transient location polling failures.
+      } finally {
+        inFlight = false
       }
     }
     void fetchDriverLocation()
     const timer = window.setInterval(() => void fetchDriverLocation(), 10_000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [effectiveMode, role, section, activeBookingForStepper])
+  }, [effectiveMode, role, section, activeBookingId, activeBookingStatus])
 
   const visibleDriverLoc = useMemo(() => {
     if (effectiveMode !== 'live' || role !== 'passenger' || section !== 'bookings' || !activeBookingForStepper) return null
@@ -627,9 +670,12 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
 
   const handleSelectRow = useCallback((table: string, row: Record<string, unknown>) => {
     const id = typeof row.id === 'string' ? row.id : ''
-    if (id) setSelectedRowId(id)
-    setSelectedTable(table)
-    setSelectedRow(row)
+    setSelectionByScope((current) => ({
+      scope: scopeKey,
+      id: id || (current.scope === scopeKey ? current.id : ''),
+      table,
+      row,
+    }))
     const patch: Record<string, string> = {}
 
     if (role === 'admin' && section === 'verification') {
@@ -794,9 +840,9 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
             <span>{driverGpsNotice}</span>
           </div>
         )}
-        <LiveRecords key={`${role}:${section}`} items={sources} refreshToken={recordsVersion} onSelectRow={handleSelectRow} onRowsLoaded={setLoadedRows} selectedId={selectedRowId} />
+        <LiveRecords key={`records:${role}:${section}`} items={sources} refreshToken={recordsVersion} onSelectRow={handleSelectRow} onRowsLoaded={handleRowsLoaded} selectedId={selectedRowId} />
         <WorkflowActions
-          key={`${role}:${section}`}
+          key={`actions:${role}:${section}`}
           role={role}
           section={section}
           fields={fields}
@@ -843,7 +889,7 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     {effectiveMode === 'live' && !section && role === 'police' && <section className='desk-panel'><div className='desk-panel-head'><div><h2>Police activity and pending task areas</h2><p>Counts above come from permitted RLS-scoped queries; open a work queue to inspect visible records.</p></div></div><div className='desk-action-row'><Link className='desk-link-button' to='/police/drivers'>Driver documents</Link><Link className='desk-link-button' to='/police/vehicles'>Vehicle documents</Link><Link className='desk-link-button' to='/police/night-permits'>Night permits</Link><Link className='desk-link-button' to='/police/qr-verification'>QR verification</Link><Link className='desk-link-button' to='/police/inspections'>Inspections & grants</Link><Link className='desk-link-button' to='/police/complaints'>Complaints</Link></div></section>}
     {effectiveMode === 'live' && !section && role === 'driver' && <section className='desk-panel'><div className='desk-panel-head'><div><h2>Driver onboarding & service status</h2><p>New drivers must complete profile, vehicle registration, and document uploads before Police review and Admin verification. Unverified drivers cannot go online or accept rides.</p></div></div><div className='desk-action-row'><Link className='desk-link-button' to='/driver/profile'>1. Profile & vehicle</Link><Link className='desk-link-button' to='/driver/documents'>2. Upload documents</Link><Link className='desk-link-button' to='/driver/availability'>3. Availability & GPS</Link><Link className='desk-link-button' to='/driver/ride-requests'>Ride requests</Link><Link className='desk-link-button' to='/driver/rides'>My rides</Link><Link className='desk-link-button' to='/driver/night-permit'>Night permit</Link></div><LiveRecords key={`${role}:overview`} items={sources} refreshToken={recordsVersion} /></section>}
     {effectiveMode === 'live' && !section && role === 'passenger' && <section className='desk-panel'><div className='desk-panel-head'><div><h2>Passenger bookings and support</h2><p>Bookings, complaints, notifications, and payment rows are fetched through the signed-in passenger's RLS view.</p></div></div><div className='desk-action-row'><Link className='desk-link-button' to='/passenger/book'>Book a ride</Link><Link className='desk-link-button' to='/passenger/bookings'>My bookings</Link><Link className='desk-link-button' to='/passenger/history'>Ride history</Link><Link className='desk-link-button' to='/passenger/complaints'>Support</Link><Link className='desk-link-button' to='/passenger/profile'>My profile</Link></div><LiveRecords key={`${role}:overview`} items={sources} refreshToken={recordsVersion} /></section>}
-    {effectiveMode === 'demo' && <DemoWorkflow key={`${role}:${section}`} role={role} section={section} />}
+    {effectiveMode === 'demo' && <DemoWorkflow key={`demo:${role}:${section}`} role={role} section={section} />}
     {role === 'passenger' && effectiveMode === 'live' && section === 'book' && <section className='desk-policy-note'><strong>Fare and route safety</strong><p>Trusted routing supplies actual road distance; routes over 10 km are rejected. The backend calculates fare using the actual server-recorded ride-start time. No client estimate is shown.</p></section>}
     {role === 'passenger' && effectiveMode === 'live' && section === 'bookings' && <section className='desk-policy-note'><strong>Confirmation and payment</strong><p>Driver acceptance does not confirm a ride. Passenger confirmation is separate. UPI creation and ride completion remain blocked by approved policy decisions.</p></section>}
   </div>

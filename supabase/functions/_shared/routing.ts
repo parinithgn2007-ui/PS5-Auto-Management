@@ -202,6 +202,13 @@ export async function getTrustedRoadRoute(origin: Coordinates, destination: Coor
     )
   }
 
+  const controller = new AbortController()
+  let abortReasonTimeout = false
+  const routingTimer = setTimeout(() => {
+    abortReasonTimeout = true
+    controller.abort(new DOMException('Routing request timed out', 'TimeoutError'))
+  }, ROUTING_TIMEOUT_MS)
+
   let response: Response
   try {
     response = await fetch(url, {
@@ -218,13 +225,14 @@ export async function getTrustedRoadRoute(origin: Coordinates, destination: Coor
         ],
         units: 'm',
       }),
-      signal: AbortSignal.timeout(ROUTING_TIMEOUT_MS),
+      signal: controller.signal,
     })
   } catch (error) {
+    clearTimeout(routingTimer)
     const errObj = error && typeof error === 'object' ? (error as { name?: unknown; message?: unknown }) : null
     const errorName = typeof errObj?.name === 'string' && errObj.name ? errObj.name : 'UnknownError'
     const rawMsg = typeof errObj?.message === 'string' ? errObj.message : String(error ?? '')
-    const timedOut = errorName === 'TimeoutError'
+    const timedOut = abortReasonTimeout || errorName === 'TimeoutError' || errorName === 'AbortError'
     logRoutingFailure('PS-5 routing fetch exception', {
       provider,
       endpointOrigin: url.origin,
@@ -249,6 +257,7 @@ export async function getTrustedRoadRoute(origin: Coordinates, destination: Coor
   const redirected = Boolean(response.redirected)
   const { finalUrl, isHttpsOrLocal } = sanitizeFinalResponseUrl(response.url)
   if (redirected && !isHttpsOrLocal) {
+    clearTimeout(routingTimer)
     logRoutingFailure('PS-5 routing insecure redirect', {
       provider,
       endpointOrigin: url.origin,
@@ -275,7 +284,7 @@ export async function getTrustedRoadRoute(origin: Coordinates, destination: Coor
     const errObj = error && typeof error === 'object' ? (error as { name?: unknown; message?: unknown }) : null
     const errorName = typeof errObj?.name === 'string' && errObj.name ? errObj.name : 'UnknownError'
     const rawMsg = typeof errObj?.message === 'string' ? errObj.message : String(error ?? '')
-    const timedOut = errorName === 'TimeoutError'
+    const timedOut = abortReasonTimeout || errorName === 'TimeoutError' || errorName === 'AbortError'
     logRoutingFailure('PS-5 routing body read failed', {
       provider,
       endpointOrigin: url.origin,
@@ -301,6 +310,8 @@ export async function getTrustedRoadRoute(origin: Coordinates, destination: Coor
       ),
       503,
     )
+  } finally {
+    clearTimeout(routingTimer)
   }
 
   if (!response.ok) {

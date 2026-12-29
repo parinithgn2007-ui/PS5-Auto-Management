@@ -740,3 +740,97 @@ test('passenger automatic driver assignment & confirmation avoids manual UUIDs/Q
   assert.match(passengerPanel, /<details className='ps5-optional-qr'>/)
   assert.doesNotMatch(passengerPanel, /Booking UUID|Accepted offer UUID|Driver UUID|qrToken/i)
 })
+
+test('booking, driver dashboard, and session checks recover cleanly on timeout, error, and repeated clicks without infinite loading', async () => {
+  const webRoot = path.join(projectRoot, 'web/src')
+  const edgeUtilsPath = path.join(webRoot, 'components/common/edge-function-utils.ts')
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(fs.readFileSync(edgeUtilsPath, 'utf8'), { mode: 'strip' })).toString('base64')}`)
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  // 1. withTimeout resolves fast work, preserves synchronous errors, and rejects hung work cleanly
+  assert.equal(await mod.withTimeout(Promise.resolve('ok'), 500, 'timeout'), 'ok')
+  await assert.rejects(
+    () => mod.withTimeout(Promise.reject(new Error('boom')), 500, 'timeout'),
+    /boom/,
+  )
+  await assert.rejects(
+    () => mod.withTimeout(new Promise(() => {}), 25, 'Timed out cleanly'),
+    (err) => err instanceof mod.RequestTimeoutError && err.message === 'Timed out cleanly',
+  )
+
+  // 2. Hung Edge Function invoke resolves with timedOut=true & status 408 instead of spinning forever
+  const hungInvokeClient = {
+    auth: {
+      getSession: async () => ({ data: { session: { access_token: 'valid-tok', expires_at: nowSec + 3600 } }, error: null }),
+      refreshSession: async () => ({ data: { session: null }, error: null }),
+    },
+    functions: {
+      invoke: () => new Promise(() => {}),
+    },
+  }
+  const timedOutResult = await mod.invokeAuthenticatedEdgeFunction(
+    hungInvokeClient,
+    'ride-booking',
+    { pickup: {}, dropoff: {} },
+    { timeoutMs: 25, authTimeoutMs: 25 },
+  )
+  assert.equal(timedOutResult.timedOut, true)
+  assert.equal(timedOutResult.httpStatus, 408)
+  assert.match(timedOutResult.errorMessage, /took too long to respond/i)
+
+  // 3. Hung refreshSession unblocks inFlightRefreshPromise after timeout so subsequent requests recover
+  let refreshAttempt = 0
+  mod.setSessionExpiredHandler(null)
+  const stuckRefreshThenRecoverClient = {
+    auth: {
+      getSession: async () => ({ data: { session: null }, error: null }),
+      refreshSession: async () => {
+        refreshAttempt += 1
+        if (refreshAttempt === 1) return await new Promise(() => {})
+        return { data: { session: { access_token: 'recovered-tok', expires_at: nowSec + 3600 } }, error: null }
+      },
+    },
+    functions: {
+      invoke: async (_fn, opts) => ({ data: { ok: true, auth: opts.headers?.Authorization }, error: null }),
+    },
+  }
+  const firstHung = await mod.invokeAuthenticatedEdgeFunction(
+    stuckRefreshThenRecoverClient,
+    'driver-vehicle-admin',
+    { action: 'driver_presence', online: true },
+    { timeoutMs: 25, authTimeoutMs: 25 },
+  )
+  assert.equal(firstHung.sessionExpired, true)
+  const secondRecovered = await mod.invokeAuthenticatedEdgeFunction(
+    stuckRefreshThenRecoverClient,
+    'driver-vehicle-admin',
+    { action: 'driver_presence', online: true },
+    { timeoutMs: 250, authTimeoutMs: 250 },
+  )
+  assert.equal(secondRecovered.error, null)
+  assert.equal(secondRecovered.data.auth, 'Bearer recovered-tok')
+
+  // 4. Verify AuthContext, LiveData, PassengerBookingPanel, RoleWorkspacePage, GPS hook, and routing loop/timeout protections
+  const authCtx = fs.readFileSync(path.join(webRoot, 'auth/AuthContext.tsx'), 'utf8')
+  const liveData = fs.readFileSync(path.join(webRoot, 'components/common/LiveData.tsx'), 'utf8')
+  const passengerPanel = fs.readFileSync(path.join(webRoot, 'components/workspaces/PassengerBookingPanel.tsx'), 'utf8')
+  const workspace = fs.readFileSync(path.join(webRoot, 'pages/RoleWorkspacePage.tsx'), 'utf8')
+  const gpsHook = fs.readFileSync(path.join(webRoot, 'hooks/useDriverGpsPublisher.ts'), 'utf8')
+  const routing = fs.readFileSync(path.join(functionsRoot, '_shared/routing.ts'), 'utf8')
+
+  assert.match(authCtx, /withTimeout\(/)
+  assert.match(authCtx, /event === 'INITIAL_SESSION' && restoringInitialSession/)
+  assert.match(liveData, /LIVE_QUERY_TIMEOUT_MS/)
+  assert.match(liveData, /onRowsLoadedRef/)
+  assert.doesNotMatch(liveData, /\[items,\s*refreshKey,\s*refreshToken,\s*onRowsLoaded\]/)
+  assert.match(passengerPanel, /try\s*\{[\s\S]*get_passenger_booking_assignment[\s\S]*catch[\s\S]*finally/)
+  assert.match(passengerPanel, /loadInFlightRef/)
+  assert.match(passengerPanel, /busyInFlightRef/)
+  assert.match(passengerPanel, /onBookingResolvedRef/)
+  assert.match(workspace, /runGate/)
+  assert.match(workspace, /activeBookingId,\s*activeBookingStatus/)
+  assert.match(workspace, /key=\{`records:\$\{role\}:\$\{section\}`\}/)
+  assert.match(workspace, /key=\{`actions:\$\{role\}:\$\{section\}`\}/)
+  assert.match(gpsHook, /pushInFlight/)
+  assert.match(routing, /clearTimeout\(routingTimer\)/)
+})

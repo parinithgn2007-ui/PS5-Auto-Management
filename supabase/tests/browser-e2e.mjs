@@ -8,8 +8,10 @@ const projectRoot = path.resolve(import.meta.dirname, '../..')
 const webRoot = path.join(projectRoot, 'web')
 const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
 const PREVIEW_PORT = 4179
+const DEV_STRICT_PORT = 4180
 const CDP_PORT = 9229
 const BASE_URL = `http://127.0.0.1:${PREVIEW_PORT}`
+const DEV_BASE_URL = `http://127.0.0.1:${DEV_STRICT_PORT}`
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -83,11 +85,26 @@ async function main() {
     cwd: webRoot,
     stdio: 'pipe',
   })
+  const devProc = spawn('cmd.exe', ['/c', 'npx', 'vite', '--bypass-lock', '--host', '127.0.0.1', '--port', String(DEV_STRICT_PORT), '--strictPort'], {
+    cwd: webRoot,
+    env: {
+      ...process.env,
+      VITE_SUPABASE_URL: 'https://e2e-mock.supabase.co',
+      VITE_SUPABASE_ANON_KEY: 'sb_publishable_e2e_mock_only',
+    },
+    stdio: 'pipe',
+  })
+  let devLogs = ''
+  devProc.stdout?.on('data', (chunk) => { devLogs += String(chunk) })
+  devProc.stderr?.on('data', (chunk) => { devLogs += String(chunk) })
   let chromeProc = null
   let ws = null
 
   try {
     await waitForHttp(`${BASE_URL}/login`, 15_000)
+    await waitForHttp(`${DEV_BASE_URL}/login`, 25_000).catch((err) => {
+      throw new Error(`${err.message}\nVite dev logs:\n${devLogs}`)
+    })
 
     chromeProc = spawn(chromePath, [
       '--headless=new',
@@ -270,10 +287,263 @@ async function main() {
     assert.deepEqual(cdp.consoleErrors, [], `Browser console errors detected: ${cdp.consoleErrors.join(' | ')}`)
     assert.deepEqual(cdp.pageErrors, [], `Uncaught browser page errors detected: ${cdp.pageErrors.join(' | ')}`)
 
-    console.log('Browser E2E passed: 33 route checks (desktop+mobile), cross-role Passenger->Driver->OTP flow, Police QR sim, 0 console/page errors.')
+    // 7. StrictMode Live-Mocked 4-Role Authenticated Dashboard, Navigation, Duplicate-Section, Error & Single-Flight Checks
+    let currentMockRole = 'driver'
+    let failDriverDocsOnce = false
+    let rideBookingCalls = 0
+    const mockUsers = {
+      driver: { id: '11111111-1111-4111-8111-111111111111', email: 'driver@ps5.test', name: 'Test Auto Driver' },
+      passenger: { id: '22222222-2222-4222-8222-222222222222', email: 'passenger@ps5.test', name: 'Test Passenger' },
+      police: { id: '33333333-3333-4333-8333-333333333333', email: 'police@ps5.test', name: 'Traffic Inspector' },
+      admin: { id: '44444444-4444-4444-8444-444444444444', email: 'admin@ps5.test', name: 'District Admin' },
+    }
+    const fakeJwt = (role) => {
+      const hdr = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+      const pay = Buffer.from(JSON.stringify({
+        sub: mockUsers[role].id,
+        email: mockUsers[role].email,
+        role: 'authenticated',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      })).toString('base64url')
+      return `${hdr}.${pay}.e2esig`
+    }
+
+    ws.addEventListener('message', async (event) => {
+      const msg = JSON.parse(String(event.data))
+      if (msg.method !== 'Fetch.requestPaused') return
+      const { requestId, request } = msg.params
+      const u = new URL(request.url)
+      const reqAllowHeaders = request.headers?.['Access-Control-Request-Headers'] || request.headers?.['access-control-request-headers']
+      const corsHeaders = [
+        { name: 'Access-Control-Allow-Origin', value: '*' },
+        { name: 'Access-Control-Allow-Headers', value: reqAllowHeaders || 'authorization, apikey, content-type, x-client-info, x-supabase-api-version, prefer, range' },
+        { name: 'Access-Control-Allow-Methods', value: 'GET, POST, PUT, PATCH, DELETE, OPTIONS' },
+        { name: 'Content-Type', value: 'application/json' },
+      ]
+      const fulfill = async (status, bodyObj, extraHeaders = []) => {
+        const body = status === 204 ? '' : Buffer.from(JSON.stringify(bodyObj)).toString('base64')
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: status,
+          responseHeaders: [...corsHeaders, ...extraHeaders],
+          ...(status === 204 ? {} : { body }),
+        })
+      }
+
+      if (request.method === 'OPTIONS') {
+        await fulfill(204, {})
+        return
+      }
+      if (u.pathname === '/auth/v1/token') {
+        const account = mockUsers[currentMockRole]
+        await fulfill(200, {
+          access_token: fakeJwt(currentMockRole),
+          token_type: 'bearer',
+          expires_in: 3600,
+          refresh_token: 'e2e-refresh-token',
+          user: { id: account.id, email: account.email, aud: 'authenticated', role: 'authenticated' },
+        })
+        return
+      }
+      if (u.pathname === '/auth/v1/user') {
+        const account = mockUsers[currentMockRole]
+        await fulfill(200, { id: account.id, email: account.email, aud: 'authenticated', role: 'authenticated' })
+        return
+      }
+      if (u.pathname.startsWith('/rest/v1/')) {
+        const table = u.pathname.replace('/rest/v1/', '')
+        const accept = String(request.headers?.Accept || request.headers?.accept || '')
+        const isSingle = accept.includes('vnd.pgrst.object+json')
+        const account = mockUsers[currentMockRole]
+
+        if (table === 'profiles') {
+          const row = { id: account.id, display_name: account.name, phone: '+919900000000', email: account.email, account_status: 'active', created_at: '2026-12-29T10:00:00Z' }
+          await fulfill(200, isSingle ? row : [row])
+          return
+        }
+        if (table === 'user_roles') {
+          const row = { role: currentMockRole }
+          await fulfill(200, isSingle ? row : [row])
+          return
+        }
+        if (table === 'driver_documents' && failDriverDocsOnce) {
+          failDriverDocsOnce = false
+          await fulfill(500, { message: 'Simulated RLS or backend failure' })
+          return
+        }
+        if (table === 'auto_stands') {
+          await fulfill(200, [{
+            id: '55555555-5555-4555-8555-555555555551',
+            name: 'Shivamogga Bus Stand',
+            code: 'SMG-BUS',
+            address: 'City Center',
+            latitude: 13.9299,
+            longitude: 75.5681,
+            status: 'active',
+            created_at: '2026-12-29T10:00:00Z',
+          }])
+          return
+        }
+        if (table === 'drivers') {
+          await fulfill(200, [{
+            id: '66666666-6666-4666-8666-666666666661',
+            status: 'pending',
+            police_reviewed_at: null,
+            verified_at: null,
+            suspended_at: null,
+            created_at: '2026-12-29T10:00:00Z',
+          }], [{ name: 'Content-Range', value: '0-0/1' }])
+          return
+        }
+        await fulfill(200, isSingle ? null : [], [{ name: 'Content-Range', value: '*/0' }])
+        return
+      }
+      if (u.pathname === '/functions/v1/ride-booking') {
+        rideBookingCalls += 1
+        await sleep(80)
+        await fulfill(201, { ok: true, bookingId: '77777777-7777-4777-8777-777777777771', status: 'offering' })
+        return
+      }
+      if (u.pathname === '/functions/v1/ride-workflow') {
+        await fulfill(200, { ok: true, booking: null, assignment: null })
+        return
+      }
+      if (u.pathname === '/functions/v1/admin-operations') {
+        await fulfill(200, { ok: true, users: [], summary: {}, oversight: { rides: [], payments: [], disputes: [] } })
+        return
+      }
+      await fulfill(200, { ok: true })
+    })
+
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://e2e-mock.supabase.co/*' }] })
+
+    const signInMockRole = async (role) => {
+      currentMockRole = role
+      await cdp.goto(`${DEV_BASE_URL}/login`)
+      await cdp.eval(`localStorage.clear();`)
+      await cdp.goto(`${DEV_BASE_URL}/login`)
+      await cdp.eval(`(() => {
+        const emailInput = document.querySelector('input[type="email"]');
+        const pwInput = document.querySelector('input[type="password"], input[autocomplete="current-password"]');
+        const setVal = (el, val) => {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+          setter.call(el, val);
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setVal(emailInput, '${mockUsers[role].email}');
+        setVal(pwInput, 'TestPass@123');
+        document.querySelector('.login-submit').click();
+      })()`)
+      await sleep(700)
+      const pathNow = await cdp.eval(`window.location.pathname`)
+      if (!pathNow.startsWith(`/${role}`)) {
+        const bodyText = await cdp.eval(`document.body.innerText || ''`)
+        assert.fail(`Expected redirect to /${role}, got ${pathNow}. Page text: ${bodyText.slice(0, 500)}`)
+      }
+    }
+
+    // Check Driver StrictMode dashboard + repeated navigation across all sections + Documents uniqueness + Error/Retry
+    await signInMockRole('driver')
+    for (const navPath of ['/driver/profile', '/driver/documents', '/driver/availability', '/driver/documents', '/driver/ride-requests', '/driver/rides', '/driver/night-permit', '/driver']) {
+      await cdp.eval(`document.querySelector('a[href="${navPath}"]')?.click()`)
+      await sleep(450)
+      const check = await cdp.eval(`(() => {
+        const titles = Array.from(document.querySelectorAll('.desk-record-stack .desk-panel-head h2')).map((el) => el.textContent.trim());
+        const statuses = Array.from(document.querySelectorAll('.desk-record-stack .desk-status')).map((el) => el.textContent.trim().toLowerCase());
+        return { path: window.location.pathname, titles, statuses, spinner: Boolean(document.querySelector('.state-spinner')) };
+      })()`)
+      assert.equal(check.path, navPath)
+      assert.equal(check.spinner, false, `${navPath} stuck on session spinner`)
+      assert.equal(new Set(check.titles).size, check.titles.length, `Duplicate LiveRecords cards on ${navPath}: ${check.titles.join(', ')}`)
+      assert.ok(!check.statuses.includes('loading'), `Stuck loading state on ${navPath}: ${check.statuses.join(', ')}`)
+      if (navPath === '/driver/documents') {
+        assert.deepEqual(check.titles, ['My driver documents', 'My submitted vehicles', 'My vehicle documents'])
+      }
+    }
+
+    // Test Driver Documents error state & Retry recovery
+    await cdp.eval(`document.querySelector('a[href="/driver/documents"]')?.click()`)
+    await sleep(300)
+    failDriverDocsOnce = true
+    await cdp.eval(`document.querySelector('.desk-record-stack .desk-refresh')?.click()`)
+    await sleep(450)
+    const errConsoleAllowed = cdp.consoleErrors.filter((msg) => !msg.includes('500'))
+    assert.deepEqual(errConsoleAllowed, [], `Unexpected console errors during simulated 500: ${errConsoleAllowed.join(' | ')}`)
+    const docErrorState = await cdp.eval(`({
+      text: document.querySelector('.desk-inline-error')?.textContent || '',
+      hasRetry: Array.from(document.querySelectorAll('.desk-inline-error button')).some((b) => b.textContent.includes('Retry')),
+      cardsCount: document.querySelectorAll('.desk-record-stack .desk-panel').length,
+    })`)
+    assert.match(docErrorState.text, /Data unavailable/)
+    assert.equal(docErrorState.hasRetry, true, 'Missing Retry button on failed query')
+    assert.equal(docErrorState.cardsCount, 3, 'Error state must still show exactly 3 document cards')
+    await cdp.eval(`document.querySelector('.desk-inline-error button')?.click()`)
+    await sleep(350)
+    const recoveredCount = await cdp.eval(`document.querySelectorAll('.desk-inline-error').length`)
+    assert.equal(recoveredCount, 0, 'Retry must clear error state cleanly')
+    cdp.consoleErrors.length = 0
+
+    // Sign out helper & test Passenger Book Ride (double-click single-flight) + My Bookings
+    await cdp.eval(`document.querySelector('.signout-button')?.click()`)
+    await sleep(350)
+    await signInMockRole('passenger')
+    await cdp.eval(`document.querySelector('a[href="/passenger/book"]')?.click()`)
+    await sleep(450)
+    await cdp.eval(`(() => {
+      const inputs = Array.from(document.querySelectorAll('.desk-form-grid input'));
+      const setVal = (el, val) => {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+        setter.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      setVal(inputs[0], 'Bus Stand');
+      setVal(inputs[1], '13.9299');
+      setVal(inputs[2], '75.5681');
+      setVal(inputs[3], 'Railway Station');
+      setVal(inputs[4], '13.9380');
+      setVal(inputs[5], '75.5750');
+      const btn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent.includes('Request trusted route and booking'));
+      btn.click();
+      btn.click();
+    })()`)
+    await sleep(450)
+    const bookText = await cdp.eval(`document.querySelector('.desk-response')?.textContent || ''`)
+    assert.match(bookText, /Booking request completed/)
+    assert.equal(rideBookingCalls, 1, `Expected single-flight booking request, got ${rideBookingCalls}`)
+    await cdp.eval(`document.querySelector('a[href="/passenger/bookings"]')?.click()`)
+    await sleep(400)
+    const bookingsStatus = await cdp.eval(`document.body.textContent || ''`)
+    assert.match(bookingsStatus, /No active or recent booking/)
+
+    // Test Police & Admin section navigation uniqueness & settled loading
+    for (const [role, paths] of [
+      ['police', ['/police/drivers', '/police/vehicles', '/police/night-permits', '/police/qr-verification', '/police/inspections', '/police/complaints', '/police']],
+      ['admin', ['/admin/users', '/admin/verification', '/admin/fares', '/admin/stands', '/admin/rides', '/admin/cases', '/admin/reports', '/admin/audit-logs', '/admin']],
+    ]) {
+      await cdp.eval(`document.querySelector('.signout-button')?.click()`)
+      await sleep(300)
+      await signInMockRole(role)
+      for (const navPath of paths) {
+        await cdp.eval(`document.querySelector('a[href="${navPath}"]')?.click()`)
+        await sleep(400)
+        const state = await cdp.eval(`(() => ({
+          titles: Array.from(document.querySelectorAll('.desk-record-stack .desk-panel-head h2')).map((el) => el.textContent.trim()),
+          stuck: Array.from(document.querySelectorAll('.desk-record-stack .desk-status')).filter((el) => el.textContent.trim().toLowerCase() === 'loading').length,
+          spinner: Boolean(document.querySelector('.state-spinner')),
+        }))()`)
+        assert.equal(state.spinner, false, `${navPath} stuck on session spinner`)
+        assert.equal(state.stuck, 0, `${navPath} has stuck loading badge`)
+        assert.equal(new Set(state.titles).size, state.titles.length, `Duplicate sections on ${navPath}`)
+      }
+    }
+
+    assert.deepEqual(cdp.consoleErrors, [], `Browser console errors detected in StrictMode suite: ${cdp.consoleErrors.join(' | ')}`)
+    assert.deepEqual(cdp.pageErrors, [], `Uncaught browser page errors detected in StrictMode suite: ${cdp.pageErrors.join(' | ')}`)
+
+    console.log('Browser E2E passed: 33 preview routes + StrictMode 4-role live-mocked dashboard/navigation/error/retry/double-click checks, 0 console/page errors.')
   } finally {
     try { ws?.close() } catch { /* ignore */ }
-    for (const proc of [chromeProc, previewProc]) {
+    for (const proc of [chromeProc, previewProc, devProc]) {
       if (!proc?.pid) continue
       try {
         if (process.platform === 'win32') {

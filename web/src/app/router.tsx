@@ -18,7 +18,7 @@ const roleRoutes: RouteObject[] = roleNames.map((role) => ({
     children: roleConfig[role].items.map((item, index) => ({
       index: index === 0,
       ...(index === 0 ? {} : { path: item.path }),
-      element: <RoleWorkspacePage role={role as RoleKey} section={item.path} />,
+      element: <RoleWorkspacePage role={role as RoleKey} key={role} section={item.path} />,
     })),
   }],
 }))

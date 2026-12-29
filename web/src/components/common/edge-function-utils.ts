@@ -1,7 +1,37 @@
 export const SESSION_EXPIRED_MESSAGE = 'Your Supabase session has expired. Please sign in again.'
+export const DEFAULT_EDGE_FUNCTION_TIMEOUT_MS = 20_000
+export const AUTH_STEP_TIMEOUT_MS = 10_000
 
 const TOKEN_EXPIRY_BUFFER_MS = 30_000
 const SESSION_INVALID_PATTERN = /supabase session is invalid or expired|valid bearer session is required|invalid jwt|jwt expired|session_not_found|refresh_token_not_found|invalid_grant/i
+
+export class RequestTimeoutError extends Error {
+  constructor(message = 'The request timed out. Please check your connection and try again.') {
+    super(message)
+    this.name = 'RequestTimeoutError'
+  }
+}
+
+export async function withTimeout<T>(
+  operation: PromiseLike<T>,
+  timeoutMs: number,
+  timeoutMessage = 'The request timed out. Please check your connection and try again.',
+): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return await operation
+  }
+  let timerId: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      Promise.resolve(operation),
+      new Promise<never>((_, reject) => {
+        timerId = setTimeout(() => reject(new RequestTimeoutError(timeoutMessage)), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId)
+  }
+}
 
 export interface AuthSessionLike {
   access_token?: string | null
@@ -64,10 +94,16 @@ export function isSessionTokenExpiringSoon(
   return expiresAtSec * 1000 <= nowMs + bufferMs
 }
 
-export async function refreshAccessTokenDeduped(client: EdgeFunctionClient): Promise<string | null> {
+export async function refreshAccessTokenDeduped(
+  client: EdgeFunctionClient,
+  timeoutMs = AUTH_STEP_TIMEOUT_MS,
+): Promise<string | null> {
   if (!inFlightRefreshPromise) {
-    inFlightRefreshPromise = client.auth
-      .refreshSession()
+    inFlightRefreshPromise = withTimeout(
+      client.auth.refreshSession(),
+      timeoutMs,
+      'Supabase session refresh timed out. Please try again.',
+    )
       .then(({ data, error }) => {
         if (error || !data.session?.access_token) return null
         return data.session.access_token
@@ -80,10 +116,18 @@ export async function refreshAccessTokenDeduped(client: EdgeFunctionClient): Pro
   return await inFlightRefreshPromise
 }
 
-async function getValidAccessToken(client: EdgeFunctionClient, forceRefresh = false): Promise<string | null> {
+async function getValidAccessToken(
+  client: EdgeFunctionClient,
+  forceRefresh = false,
+  authTimeoutMs = AUTH_STEP_TIMEOUT_MS,
+): Promise<string | null> {
   if (!forceRefresh) {
     try {
-      const { data, error } = await client.auth.getSession()
+      const { data, error } = await withTimeout(
+        client.auth.getSession(),
+        authTimeoutMs,
+        'Supabase session check timed out.',
+      )
       if (!error && data.session?.access_token && !isSessionTokenExpiringSoon(data.session)) {
         return data.session.access_token
       }
@@ -91,7 +135,7 @@ async function getValidAccessToken(client: EdgeFunctionClient, forceRefresh = fa
       // Fall through to deduped refresh attempt.
     }
   }
-  return await refreshAccessTokenDeduped(client)
+  return await refreshAccessTokenDeduped(client, authTimeoutMs)
 }
 
 function getHttpErrorStatus(error: unknown): number | null {
@@ -105,17 +149,38 @@ export async function invokeAuthenticatedEdgeFunction(
   client: EdgeFunctionClient,
   functionName: string,
   body: Record<string, unknown>,
-): Promise<{ data: unknown; error: unknown; errorMessage: string | null; sessionExpired: boolean; httpStatus: number | null }> {
-  const token = await getValidAccessToken(client, false)
+  options?: { timeoutMs?: number; authTimeoutMs?: number },
+): Promise<{
+  data: unknown
+  error: unknown
+  errorMessage: string | null
+  sessionExpired: boolean
+  httpStatus: number | null
+  timedOut?: boolean
+}> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_EDGE_FUNCTION_TIMEOUT_MS
+  const authTimeoutMs = options?.authTimeoutMs ?? AUTH_STEP_TIMEOUT_MS
+  const token = await getValidAccessToken(client, false, authTimeoutMs)
   if (!token) {
     await sessionExpiredHandler?.(SESSION_EXPIRED_MESSAGE)
     return { data: null, error: new Error(SESSION_EXPIRED_MESSAGE), errorMessage: SESSION_EXPIRED_MESSAGE, sessionExpired: true, httpStatus: 401 }
   }
 
-  const first = await client.functions.invoke(functionName, {
-    body,
-    headers: { Authorization: `Bearer ${token}` },
-  })
+  let first: { data: unknown; error: unknown }
+  try {
+    first = await withTimeout(
+      client.functions.invoke(functionName, {
+        body,
+        headers: { Authorization: `Bearer ${token}` },
+      }),
+      timeoutMs,
+      'The server took too long to respond. Please check your connection and retry.',
+    )
+  } catch (err) {
+    const timedOut = err instanceof RequestTimeoutError
+    const errorMessage = err instanceof Error && err.message ? err.message : 'Edge Function request failed'
+    return { data: null, error: err, errorMessage, sessionExpired: false, httpStatus: timedOut ? 408 : null, timedOut }
+  }
   if (!first.error) {
     return { data: first.data, error: null, errorMessage: null, sessionExpired: false, httpStatus: 200 }
   }
@@ -127,16 +192,27 @@ export async function invokeAuthenticatedEdgeFunction(
   }
 
   // Retry once after forcing a single deduplicated refresh-token exchange.
-  const refreshedToken = await getValidAccessToken(client, true)
+  const refreshedToken = await getValidAccessToken(client, true, authTimeoutMs)
   if (!refreshedToken) {
     await sessionExpiredHandler?.(SESSION_EXPIRED_MESSAGE)
     return { data: null, error: new Error(SESSION_EXPIRED_MESSAGE), errorMessage: SESSION_EXPIRED_MESSAGE, sessionExpired: true, httpStatus: 401 }
   }
 
-  const retry = await client.functions.invoke(functionName, {
-    body,
-    headers: { Authorization: `Bearer ${refreshedToken}` },
-  })
+  let retry: { data: unknown; error: unknown }
+  try {
+    retry = await withTimeout(
+      client.functions.invoke(functionName, {
+        body,
+        headers: { Authorization: `Bearer ${refreshedToken}` },
+      }),
+      timeoutMs,
+      'The server took too long to respond. Please check your connection and retry.',
+    )
+  } catch (err) {
+    const timedOut = err instanceof RequestTimeoutError
+    const errorMessage = err instanceof Error && err.message ? err.message : 'Edge Function request failed'
+    return { data: null, error: err, errorMessage, sessionExpired: false, httpStatus: timedOut ? 408 : null, timedOut }
+  }
   if (!retry.error) {
     return { data: retry.data, error: null, errorMessage: null, sessionExpired: false, httpStatus: 200 }
   }

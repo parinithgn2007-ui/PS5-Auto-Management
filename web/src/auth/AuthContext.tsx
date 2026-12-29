@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import {
+  AUTH_STEP_TIMEOUT_MS,
   extractEdgeFunctionError,
   isSessionExpiredErrorText,
   isSessionTokenExpiringSoon,
   refreshAccessTokenDeduped,
+  RequestTimeoutError,
   SESSION_EXPIRED_MESSAGE,
   setSessionExpiredHandler,
+  withTimeout,
 } from '../components/common/edge-function-utils'
 import { supabase, supabaseConfigurationError } from '../lib/supabase'
 import { roleNames, type RoleKey } from '../types/navigation'
@@ -88,18 +91,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     })
     try {
-      const [profileResult, roleResult] = await Promise.all([
-        supabase.from('profiles')
-          .select('id, display_name, account_status')
-          .eq('id', session.user.id)
-          .maybeSingle(),
-        // M1 RLS exposes only this user's active role. revoked_at is not granted
-        // as a selectable column to authenticated clients, so do not filter it here.
-        supabase.from('user_roles')
-          .select('role')
-          .eq('user_id', session.user.id)
-          .maybeSingle(),
-      ])
+      const [profileResult, roleResult] = await withTimeout(
+        Promise.all([
+          supabase.from('profiles')
+            .select('id, display_name, account_status')
+            .eq('id', session.user.id)
+            .maybeSingle(),
+          // M1 RLS exposes only this user's active role. revoked_at is not granted
+          // as a selectable column to authenticated clients, so do not filter it here.
+          supabase.from('user_roles')
+            .select('role')
+            .eq('user_id', session.user.id)
+            .maybeSingle(),
+        ]),
+        AUTH_STEP_TIMEOUT_MS,
+        'Loading your profile and role timed out. Check your connection and retry.',
+      )
       if (requestVersion !== identityVersion.current) return
       if (profileResult.error || roleResult.error) {
         console.error('PS-5 identity lookup failed', {
@@ -138,6 +145,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (requestVersion !== identityVersion.current) return
       console.error('PS-5 identity request failed', error)
+      const isTimeout = error instanceof RequestTimeoutError
       setState((current) => ({
         user: session.user,
         role: null,
@@ -146,7 +154,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         passwordRecovery: recoveryOverride ?? current.passwordRecovery,
         configurationError: null,
         identityIssue: 'data_unavailable',
-        identityError: 'Supabase could not be reached while loading your profile and role. Check the connection and retry.',
+        identityError: isTimeout
+          ? error.message
+          : 'Supabase could not be reached while loading your profile and role. Check the connection and retry.',
       }))
     }
   }, [])
@@ -162,11 +172,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     const client = supabase
     let active = true
+    let restoringInitialSession = true
     const initialVersion = ++identityVersion.current
 
     const restoreSession = async () => {
       try {
-        const { data, error } = await client.auth.getSession()
+        const { data, error } = await withTimeout(
+          client.auth.getSession(),
+          AUTH_STEP_TIMEOUT_MS,
+          'Checking your saved Supabase session timed out. Please retry or sign in again.',
+        )
         if (!active || initialVersion !== identityVersion.current) return
         if (error) {
           if (isSessionExpiredErrorText(error.message)) {
@@ -190,12 +205,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
             return
           }
-          const refreshed = await client.auth.getSession()
+          const refreshed = await withTimeout(
+            client.auth.getSession(),
+            AUTH_STEP_TIMEOUT_MS,
+            'Session restoration timed out.',
+          )
           activeSession = refreshed.data.session
         }
 
         if (activeSession) {
-          const { error: userError } = await client.auth.getUser()
+          const { error: userError } = await withTimeout(
+            client.auth.getUser(),
+            AUTH_STEP_TIMEOUT_MS,
+            'Session verification timed out. Check your connection and retry.',
+          )
           if (!active || initialVersion !== identityVersion.current) return
           if (userError && (userError.status === 401 || userError.status === 403 || isSessionExpiredErrorText(userError.message))) {
             const freshToken = await refreshAccessTokenDeduped(client)
@@ -204,13 +227,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
               return
             }
-            const refreshed = await client.auth.getSession()
+            const refreshed = await withTimeout(
+              client.auth.getSession(),
+              AUTH_STEP_TIMEOUT_MS,
+              'Session restoration timed out.',
+            )
             activeSession = refreshed.data.session
           }
         }
 
         if (active && initialVersion === identityVersion.current) {
-          void loadIdentity(activeSession, initialVersion)
+          await loadIdentity(activeSession, initialVersion)
         }
       } catch (error: unknown) {
         if (!active || initialVersion !== identityVersion.current) return
@@ -219,25 +246,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           ...current,
           loading: false,
           identityIssue: 'data_unavailable',
-          identityError: 'The saved Supabase session could not be restored. Check the connection and retry.',
+          identityError: error instanceof RequestTimeoutError
+            ? error.message
+            : 'The saved Supabase session could not be restored. Check the connection and retry.',
         }))
+      } finally {
+        restoringInitialSession = false
       }
     }
 
     void restoreSession()
 
+    const pendingAuthTimers = new Set<number>()
     const { data: listener } = client.auth.onAuthStateChange((event, session) => {
-      const version = ++identityVersion.current
+      if (event === 'INITIAL_SESSION' && restoringInitialSession) {
+        return
+      }
       const recovery = event === 'PASSWORD_RECOVERY' ? true : event === 'SIGNED_OUT' ? false : undefined
       // Leave Supabase's auth callback before querying tables to avoid re-entering its auth lock.
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        pendingAuthTimers.delete(timerId)
         if (!active) return
+        const version = ++identityVersion.current
         if (event === 'SIGNED_OUT') {
           void loadIdentity(null, version, false)
           return
         }
         void loadIdentity(session, version, recovery)
       }, 0)
+      pendingAuthTimers.add(timerId)
     })
 
     const onStorageSync = (event: StorageEvent) => {
@@ -247,16 +284,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return
       }
       const version = ++identityVersion.current
-      void client.auth.getSession().then(({ data }) => {
-        if (active && version === identityVersion.current) {
-          void loadIdentity(data.session, version)
-        }
-      })
+      void withTimeout(client.auth.getSession(), AUTH_STEP_TIMEOUT_MS, 'Cross-tab session check timed out.')
+        .then(({ data }) => {
+          if (active && version === identityVersion.current) {
+            void loadIdentity(data.session, version)
+          }
+        })
+        .catch(() => undefined)
     }
     window.addEventListener('storage', onStorageSync)
 
     return () => {
       active = false
+      for (const timerId of pendingAuthTimers) window.clearTimeout(timerId)
+      pendingAuthTimers.clear()
       listener.subscription.unsubscribe()
       window.removeEventListener('storage', onStorageSync)
     }

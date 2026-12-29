@@ -77,7 +77,7 @@ export function AdminUsersPanel({ onCompleted }: { onCompleted: () => void }) {
           <div className='desk-panel-tools'><button type='button' className='desk-refresh' onClick={() => { setLoading(true); setRefreshTick((t) => t + 1) }}>Refresh</button><span className='desk-status'>{loading ? 'loading' : loadError ? 'unavailable' : `${users.length} users`}</span></div>
         </div>
         {loadError ? (
-          <div className='desk-inline-error'><strong>Directory unavailable</strong><span>{loadError}</span></div>
+          <div className='desk-inline-error'><strong>Directory unavailable</strong><span>{loadError}</span><button type='button' className='desk-refresh' onClick={() => { setLoading(true); setRefreshTick((t) => t + 1) }}>Retry</button></div>
         ) : users.length === 0 ? (
           <div className='desk-empty'><strong>No users returned</strong><p>No user rows are currently visible.</p></div>
         ) : (
@@ -313,8 +313,8 @@ export function AdminRidesOversightPanel() {
         <div><h2>District rides, payments & disputes oversight</h2><p>Redacted read-only monitoring via `admin-operations`</p></div>
         <div className='desk-panel-tools'><button type='button' className='desk-refresh' onClick={() => { setLoading(true); setRefreshTick((t) => t + 1) }}>Refresh</button><span className='desk-status'>{loading ? 'loading' : error ? 'unavailable' : `${data?.rides.length ?? 0} rides`}</span></div>
       </div>
-      {loading ? <p className='desk-muted'>Loading oversight records…</p> : error ? (
-        <div className='desk-inline-error'><strong>Oversight feed unavailable</strong><span>{error}</span></div>
+      {loading && !data ? <p className='desk-muted'>Loading oversight records…</p> : error ? (
+        <div className='desk-inline-error'><strong>Oversight feed unavailable</strong><span>{error}</span><button type='button' className='desk-refresh' onClick={() => { setLoading(true); setRefreshTick((t) => t + 1) }}>Retry</button></div>
       ) : data && (
         <div className='desk-stack'>
           <p className='desk-help'>Loaded {data.rides.length} recent bookings, {data.payments.length} payment records, and {data.disputes.length} cash disputes.</p>
@@ -444,8 +444,8 @@ export function AdminReportsPanel() {
           <div><h2>Live district operational report</h2><p>Aggregated via trusted `admin-operations` RPC — zero fabricated figures</p></div>
           <div className='desk-panel-tools'><button type='button' className='desk-refresh' onClick={() => { setLoading(true); setRefreshTick((t) => t + 1) }}>Refresh</button><span className='desk-status'>{loading ? 'loading' : error ? 'unavailable' : 'live'}</span></div>
         </div>
-        {loading && <p className='desk-muted'>Loading operational report…</p>}
-        {error && <div className='desk-inline-error'><strong>Reporting unavailable</strong><span>{error}</span></div>}
+        {loading && !summary && <p className='desk-muted'>Loading operational report…</p>}
+        {error && <div className='desk-inline-error'><strong>Reporting unavailable</strong><span>{error}</span><button type='button' className='desk-refresh' onClick={() => { setLoading(true); setRefreshTick((t) => t + 1) }}>Retry</button></div>}
       </section>
       {summary && !error && <AdminCharts summary={summary} />}
     </div>

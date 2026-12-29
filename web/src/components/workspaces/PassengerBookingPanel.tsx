@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { supabase } from '../../lib/supabase'
 import { invokeAuthenticatedEdgeFunction, summarizeActionResponse } from '../common/edge-function-utils'
@@ -79,7 +79,7 @@ export function PassengerBookingPanel({
     error: string
     data: AssignmentResponse
   }>({
-    loading: true,
+    loading: Boolean(supabase),
     error: '',
     data: { booking: null, assignment: null },
   })
@@ -89,38 +89,64 @@ export function PassengerBookingPanel({
   const [cancelReason, setCancelReason] = useState('')
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [localRefresh, setLocalRefresh] = useState(0)
+  const onBookingResolvedRef = useRef(onBookingResolved)
+  const loadInFlightRef = useRef(false)
+  const busyInFlightRef = useRef(false)
+
+  useEffect(() => {
+    onBookingResolvedRef.current = onBookingResolved
+  }, [onBookingResolved])
 
   useEffect(() => {
     const client = supabase
     if (!client) return
+    if (loadInFlightRef.current) return
     let active = true
+    loadInFlightRef.current = true
     const loadAssignment = async () => {
-      const body: Record<string, unknown> = { action: 'get_passenger_booking_assignment' }
-      if (selectedBookingId) body.bookingId = selectedBookingId
-      const result = await invokeAuthenticatedEdgeFunction(client, 'ride-workflow', body)
-      if (!active) return
-      if (result.error) {
+      try {
+        const body: Record<string, unknown> = { action: 'get_passenger_booking_assignment' }
+        if (selectedBookingId) body.bookingId = selectedBookingId
+        const result = await invokeAuthenticatedEdgeFunction(client, 'ride-workflow', body)
+        if (!active) return
+        if (result.error) {
+          setState((current) => ({
+            loading: false,
+            error: result.errorMessage || 'Unable to load current booking assignment.',
+            data: current.data,
+          }))
+          return
+        }
+        const payload = (result.data ?? {}) as {
+          booking?: PassengerBookingSummary | null
+          assignment?: PassengerDriverAssignment | null
+        }
+        const nextData: AssignmentResponse = {
+          booking: payload.booking ?? null,
+          assignment: payload.assignment ?? null,
+        }
+        setState({ loading: false, error: '', data: nextData })
+        onBookingResolvedRef.current?.(nextData.booking)
+      } catch (err) {
+        if (!active) return
         setState((current) => ({
           loading: false,
-          error: result.errorMessage || 'Unable to load current booking assignment.',
+          error: err instanceof Error ? err.message : 'Unable to load current booking assignment.',
           data: current.data,
         }))
-        return
+      } finally {
+        loadInFlightRef.current = false
+        if (active) {
+          setState((current) => (current.loading ? { ...current, loading: false } : current))
+        }
       }
-      const payload = (result.data ?? {}) as {
-        booking?: PassengerBookingSummary | null
-        assignment?: PassengerDriverAssignment | null
-      }
-      const nextData: AssignmentResponse = {
-        booking: payload.booking ?? null,
-        assignment: payload.assignment ?? null,
-      }
-      setState({ loading: false, error: '', data: nextData })
-      onBookingResolved?.(nextData.booking)
     }
     void loadAssignment()
-    return () => { active = false }
-  }, [selectedBookingId, refreshToken, localRefresh, onBookingResolved])
+    return () => {
+      active = false
+      loadInFlightRef.current = false
+    }
+  }, [selectedBookingId, refreshToken, localRefresh])
 
   const booking = state.data.booking
   const assignment = state.data.assignment
@@ -143,6 +169,8 @@ export function PassengerBookingPanel({
 
   const runWorkflow = async (functionName: string, body: Record<string, unknown>) => {
     if (!supabase) { setActionMessage('Supabase configuration is unavailable.'); return }
+    if (busyInFlightRef.current) return
+    busyInFlightRef.current = true
     setBusy(true)
     setActionMessage('')
     try {
@@ -159,6 +187,7 @@ export function PassengerBookingPanel({
     } catch (error) {
       setActionMessage('Request did not complete: ' + (error instanceof Error ? error.message : 'Operation failed.'))
     } finally {
+      busyInFlightRef.current = false
       setBusy(false)
     }
   }
@@ -194,6 +223,7 @@ export function PassengerBookingPanel({
         <div className='desk-inline-error'>
           <strong>Could not refresh booking assignment</strong>
           <span>{state.error}</span>
+          <button type='button' className='desk-refresh' onClick={() => setLocalRefresh((v) => v + 1)}>Retry</button>
         </div>
       )}
 
