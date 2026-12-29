@@ -94,12 +94,31 @@ serve(async (request) => {
       throw new AuthError('QR token is invalid', 400)
     }
     const tokenHash = body.token ? await sha256Bytea(body.token) : null
-    const { data, error } = await context.db.rpc('verify_driver_qr', {
+    const { data, error } = await context.db.rpc('verify_driver_qr_details', {
       p_token_hash: tokenHash,
       p_officer_user_id: context.user.id,
     })
     if (error) safeRpcError(error)
-    return jsonResponse(request, 200, { ok: true, result: data })
+    const details = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+    return jsonResponse(request, 200, { ok: true, result: details.result ?? 'invalid', details })
+  }
+
+  if (action === 'verify_passenger_qr') {
+    requireRole(context, ['passenger'])
+    await enforceRateLimit(context, 'qr_verify')
+    const bookingId = requiredUuid((body as Body & { bookingId?: unknown }).bookingId, 'bookingId')
+    if (body.token !== undefined && (typeof body.token !== 'string' || body.token.length > 128)) {
+      throw new AuthError('QR token is invalid', 400)
+    }
+    const tokenHash = body.token ? await sha256Bytea(body.token) : null
+    const { data, error } = await context.db.rpc('verify_passenger_driver_qr', {
+      p_token_hash: tokenHash,
+      p_passenger_user_id: context.user.id,
+      p_booking_id: bookingId,
+    })
+    if (error) safeRpcError(error)
+    const details = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+    return jsonResponse(request, 200, { ok: true, result: details.result ?? 'invalid', details })
   }
 
   return jsonResponse(request, 400, { error: 'Unsupported operation' })

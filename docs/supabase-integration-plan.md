@@ -80,7 +80,7 @@ The booking/ride state machine and payment state machine are distinct. Cash coll
 
 ## Current repository implementation status
 
-M1-M9 are version-controlled SQL files. Phase 5 adds `supabase/migrations/20261230020000_phase5_backend_workflows.sql`, Edge Function source, `supabase/config.toml`, and `docs/edge-functions-setup.md`. These describe source changes only: no migration was applied and no function or secret was deployed to the hosted Supabase project.
+M1-M10 are version-controlled SQL files. The linked project records M1 as applied; M2-M10 remain pending and were not applied in this implementation. Phase 5 adds Edge Function source, `supabase/config.toml`, and `docs/edge-functions-setup.md`; no function was deployed and no Edge Function secret was configured in the hosted project.
 
 - M1-M2 implement identity/roles and driver/vehicle records with private document buckets, review history and assignment history.
 - M3-M4 implement district-wide versioned fare rules, police-reviewed night permits, and hash-only QR credentials. QR issuance still requires an approved issuer-role policy.

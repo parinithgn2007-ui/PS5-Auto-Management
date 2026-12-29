@@ -13,6 +13,17 @@ interface Body {
   online?: unknown
   latitude?: unknown
   longitude?: unknown
+  licenseNumber?: unknown
+  licenseState?: unknown
+  registrationNumber?: unknown
+  vehicleType?: unknown
+  makeModel?: unknown
+  capacity?: unknown
+  targetKind?: unknown
+  storagePath?: unknown
+  documentType?: unknown
+  last4?: unknown
+  expiresOn?: unknown
 }
 
 function optionalText(value: unknown, max = 1000): string | null {
@@ -68,19 +79,19 @@ serve(async (request) => {
         p_decision: requiredString(body.decision, 'decision', 16), p_remarks: optionalText(body.remarks),
       })
       break
-    case 'admin_review_driver_document':
-      requireRole(context, ['admin'])
-      await enforceRateLimit(context, 'admin_verification')
-      result = await context.db.rpc('admin_review_driver_document', {
-        p_admin_user_id: id, p_document_id: requiredUuid(body.documentId, 'documentId'),
+    case 'police_review_driver_document':
+      requireRole(context, ['police'])
+      await enforceRateLimit(context, 'document_review')
+      result = await context.db.rpc('police_review_driver_document', {
+        p_officer_user_id: id, p_document_id: requiredUuid(body.documentId, 'documentId'),
         p_decision: requiredString(body.decision, 'decision', 16), p_reason: optionalText(body.reason),
       })
       break
-    case 'admin_review_vehicle_document':
-      requireRole(context, ['admin'])
-      await enforceRateLimit(context, 'admin_verification')
-      result = await context.db.rpc('admin_review_vehicle_document', {
-        p_admin_user_id: id, p_document_id: requiredUuid(body.documentId, 'documentId'),
+    case 'police_review_vehicle_document':
+      requireRole(context, ['police'])
+      await enforceRateLimit(context, 'document_review')
+      result = await context.db.rpc('police_review_vehicle_document', {
+        p_officer_user_id: id, p_document_id: requiredUuid(body.documentId, 'documentId'),
         p_decision: requiredString(body.decision, 'decision', 16), p_reason: optionalText(body.reason),
       })
       break
@@ -101,6 +112,53 @@ serve(async (request) => {
         p_is_online: body.online,
         p_latitude: body.online ? coordinate(body.latitude, -90, 90) : null,
         p_longitude: body.online ? coordinate(body.longitude, -180, 180) : null,
+      })
+      break
+    case 'driver_register_profile':
+      requireRole(context, ['driver'])
+      await enforceRateLimit(context, 'driver_review')
+      result = await context.db.rpc('driver_upsert_profile', {
+        p_driver_user_id: id,
+        p_license_number: requiredString(body.licenseNumber, 'licenseNumber', 64),
+        p_license_state: optionalText(body.licenseState, 64),
+      })
+      break
+    case 'driver_register_vehicle':
+      requireRole(context, ['driver'])
+      await enforceRateLimit(context, 'vehicle_review')
+      result = await context.db.rpc('driver_register_vehicle', {
+        p_driver_user_id: id,
+        p_registration_number: requiredString(body.registrationNumber, 'registrationNumber', 32),
+        p_vehicle_type: optionalText(body.vehicleType, 40) ?? 'auto_rickshaw',
+        p_make_model: optionalText(body.makeModel, 100),
+        p_capacity: typeof body.capacity === 'number' && Number.isSafeInteger(body.capacity) && body.capacity > 0 ? body.capacity : 3,
+      })
+      break
+    case 'driver_record_document':
+      requireRole(context, ['driver'])
+      await enforceRateLimit(context, 'document_review')
+      result = await context.db.rpc('driver_record_document_metadata', {
+        p_driver_user_id: id,
+        p_target_kind: requiredString(body.targetKind, 'targetKind', 16),
+        p_vehicle_id: body.vehicleId === undefined || body.vehicleId === null || body.vehicleId === '' ? null : requiredUuid(body.vehicleId, 'vehicleId'),
+        p_storage_path: requiredString(body.storagePath, 'storagePath', 300),
+        p_document_type: requiredString(body.documentType, 'documentType', 32),
+        p_last4: optionalText(body.last4, 4),
+        p_expires_on: optionalText(body.expiresOn, 20),
+      })
+      break
+    case 'driver_remove_pending_photograph':
+      requireRole(context, ['driver'])
+      await enforceRateLimit(context, 'document_review')
+      result = await context.db.rpc('driver_remove_pending_photograph', {
+        p_driver_user_id: id,
+      })
+      break
+    case 'driver_submit_verification':
+      requireRole(context, ['driver'])
+      await enforceRateLimit(context, 'driver_review')
+      result = await context.db.rpc('driver_submit_for_verification', {
+        p_driver_user_id: id,
       })
       break
     default:

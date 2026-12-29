@@ -179,6 +179,8 @@ AS $function$
     public.ps5_haversine_km(b.pickup_latitude, b.pickup_longitude, p.latitude, p.longitude)
   FROM public.ride_bookings b
   JOIN public.drivers d ON d.status = 'active' AND d.is_online
+  JOIN public.user_roles ur ON ur.user_id = d.user_id
+    AND ur.role = 'driver' AND ur.revoked_at IS NULL
   JOIN public.vehicle_driver_assignments a ON a.driver_id = d.id AND a.unassigned_at IS NULL
   JOIN public.vehicles v ON v.id = a.vehicle_id AND v.status = 'active'
   JOIN public.driver_presence p ON p.driver_id = d.id

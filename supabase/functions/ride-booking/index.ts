@@ -1,5 +1,5 @@
 import { authenticateRequest, requireRole } from '../_shared/supabase.ts'
-import { AuthError, jsonResponse, readJson, requiredString, safeRpcError, serve } from '../_shared/http.ts'
+import { AuthError, extractRpcErrorDetails, jsonResponse, readJson, safeRpcError, serve } from '../_shared/http.ts'
 import { enforceRateLimit } from '../_shared/rate-limit.ts'
 import { getTrustedRoadRoute } from '../_shared/routing.ts'
 import { dispatchNext } from '../_shared/dispatch.ts'
@@ -41,6 +41,7 @@ serve(async (request) => {
     latitude: coordinate(body.dropoff.latitude, -90, 90),
     longitude: coordinate(body.dropoff.longitude, -180, 180),
   }
+  const idempotencyKey = uuid(body.idempotencyKey)
   const route = await getTrustedRoadRoute(pickup, dropoff)
   const { data: booking, error } = await context.db.rpc('create_ride_booking', {
     p_passenger_user_id: context.user.id,
@@ -53,12 +54,32 @@ serve(async (request) => {
     p_actual_road_distance_km: route.distanceKm,
     p_route_provider: route.provider,
     p_route_provider_reference: route.reference,
-    p_idempotency_key: uuid(body.idempotencyKey),
+    p_idempotency_key: idempotencyKey,
   })
-  if (error) safeRpcError(error)
+  if (error) {
+    const rpcInfo = extractRpcErrorDetails(error)
+    console.error('PS-5 ride-booking RPC failed', {
+      stage: 'create_ride_booking',
+      sqlstate: rpcInfo.code,
+      hasMessage: Boolean(rpcInfo.message),
+      noActiveFarePolicy: /no active approved/i.test(rpcInfo.message),
+    })
+    safeRpcError(error, 'create_ride_booking')
+  }
   const bookingId = (booking as { id?: string } | null)?.id
   if (!bookingId) throw new AuthError('Booking record could not be created', 500)
 
-  const dispatch = await dispatchNext(context.db, bookingId)
+  let dispatch: { offerId: string | null; status: string }
+  try {
+    dispatch = await dispatchNext(context.db, bookingId)
+  } catch (dispatchErr) {
+    const errInfo = extractRpcErrorDetails(dispatchErr)
+    console.error('PS-5 ride-booking dispatch failed', {
+      stage: 'dispatch_next',
+      sqlstate: errInfo.code,
+      errorName: dispatchErr instanceof Error ? dispatchErr.name : 'UnknownError',
+    })
+    throw dispatchErr
+  }
   return jsonResponse(request, 201, { ok: true, bookingId, status: dispatch.status })
 })

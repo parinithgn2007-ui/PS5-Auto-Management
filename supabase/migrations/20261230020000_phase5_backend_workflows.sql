@@ -170,8 +170,8 @@ $function$;
 REVOKE ALL ON FUNCTION public.police_record_vehicle_review(uuid, uuid, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.police_record_vehicle_review(uuid, uuid, text) TO service_role;
 
-CREATE OR REPLACE FUNCTION public.admin_review_driver_document(
-  p_admin_user_id uuid, p_document_id uuid, p_decision text, p_reason text DEFAULT NULL
+CREATE OR REPLACE FUNCTION public.police_review_driver_document(
+  p_officer_user_id uuid, p_document_id uuid, p_decision text, p_reason text DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
@@ -179,22 +179,24 @@ AS $function$
 DECLARE v_driver_id uuid;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.user_roles ur
-    WHERE ur.user_id = p_admin_user_id AND ur.role = 'admin' AND ur.revoked_at IS NULL) THEN
-    RAISE EXCEPTION 'Active system administrator role is required';
+    WHERE ur.user_id = p_officer_user_id AND ur.role = 'police' AND ur.revoked_at IS NULL) THEN
+    RAISE EXCEPTION 'Active traffic police role is required';
   END IF;
   IF p_decision NOT IN ('approve', 'reject') THEN RAISE EXCEPTION 'Decision must be approve or reject'; END IF;
   UPDATE public.driver_documents SET status = CASE p_decision WHEN 'approve' THEN 'approved' ELSE 'rejected' END,
-    reviewed_by = p_admin_user_id, reviewed_at = pg_catalog.now(), rejection_reason = p_reason
-  WHERE id = p_document_id AND status IN ('pending', 'rejected') RETURNING driver_id INTO v_driver_id;
+    reviewed_by = p_officer_user_id, reviewed_at = pg_catalog.now(), rejection_reason = p_reason
+  WHERE id = p_document_id AND status IN ('pending', 'rejected')
+    AND (p_decision <> 'approve' OR expires_on IS NULL
+      OR expires_on >= (pg_catalog.now() AT TIME ZONE 'Asia/Kolkata')::date) RETURNING driver_id INTO v_driver_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'Driver document is not reviewable'; END IF;
   RETURN p_document_id;
 END;
 $function$;
-REVOKE ALL ON FUNCTION public.admin_review_driver_document(uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.admin_review_driver_document(uuid, uuid, text, text) TO service_role;
+REVOKE ALL ON FUNCTION public.police_review_driver_document(uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.police_review_driver_document(uuid, uuid, text, text) TO service_role;
 
-CREATE OR REPLACE FUNCTION public.admin_review_vehicle_document(
-  p_admin_user_id uuid, p_document_id uuid, p_decision text, p_reason text DEFAULT NULL
+CREATE OR REPLACE FUNCTION public.police_review_vehicle_document(
+  p_officer_user_id uuid, p_document_id uuid, p_decision text, p_reason text DEFAULT NULL
 )
 RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
@@ -202,19 +204,21 @@ AS $function$
 DECLARE v_vehicle_id uuid;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.user_roles ur
-    WHERE ur.user_id = p_admin_user_id AND ur.role = 'admin' AND ur.revoked_at IS NULL) THEN
-    RAISE EXCEPTION 'Active system administrator role is required';
+    WHERE ur.user_id = p_officer_user_id AND ur.role = 'police' AND ur.revoked_at IS NULL) THEN
+    RAISE EXCEPTION 'Active traffic police role is required';
   END IF;
   IF p_decision NOT IN ('approve', 'reject') THEN RAISE EXCEPTION 'Decision must be approve or reject'; END IF;
   UPDATE public.vehicle_documents SET status = CASE p_decision WHEN 'approve' THEN 'approved' ELSE 'rejected' END,
-    reviewed_by = p_admin_user_id, reviewed_at = pg_catalog.now(), rejection_reason = p_reason
-  WHERE id = p_document_id AND status IN ('pending', 'rejected') RETURNING vehicle_id INTO v_vehicle_id;
+    reviewed_by = p_officer_user_id, reviewed_at = pg_catalog.now(), rejection_reason = p_reason
+  WHERE id = p_document_id AND status IN ('pending', 'rejected')
+    AND (p_decision <> 'approve' OR expires_on IS NULL
+      OR expires_on >= (pg_catalog.now() AT TIME ZONE 'Asia/Kolkata')::date) RETURNING vehicle_id INTO v_vehicle_id;
   IF NOT FOUND THEN RAISE EXCEPTION 'Vehicle document is not reviewable'; END IF;
   RETURN p_document_id;
 END;
 $function$;
-REVOKE ALL ON FUNCTION public.admin_review_vehicle_document(uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.admin_review_vehicle_document(uuid, uuid, text, text) TO service_role;
+REVOKE ALL ON FUNCTION public.police_review_vehicle_document(uuid, uuid, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.police_review_vehicle_document(uuid, uuid, text, text) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.submit_driver_night_permit_request(
   p_driver_user_id uuid,
@@ -598,6 +602,7 @@ DECLARE
   v_old_status text;
   v_new_status text;
   v_event_id uuid;
+  v_existing_event public.razorpay_webhook_events%ROWTYPE;
 BEGIN
   IF p_event_id IS NULL OR p_event_id = '' OR p_order_reference IS NULL OR p_order_reference = ''
     OR p_result NOT IN ('succeeded', 'failed') THEN RAISE EXCEPTION 'Verified webhook event is invalid'; END IF;
@@ -605,7 +610,23 @@ BEGIN
     provider_event_id, provider_order_reference, provider_payment_reference, result)
   VALUES (p_event_id, p_order_reference, p_payment_reference, p_result)
   ON CONFLICT (provider_event_id) DO NOTHING RETURNING id INTO v_event_id;
-  IF NOT FOUND THEN RETURN 'duplicate'; END IF;
+  IF NOT FOUND THEN
+    SELECT e.* INTO v_existing_event
+      FROM public.razorpay_webhook_events e
+      WHERE e.provider_event_id = p_event_id
+      FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Webhook event could not be loaded for reconciliation'; END IF;
+    IF v_existing_event.provider_order_reference IS DISTINCT FROM p_order_reference
+      OR v_existing_event.provider_payment_reference IS DISTINCT FROM p_payment_reference
+      OR v_existing_event.result IS DISTINCT FROM p_result THEN
+      RAISE EXCEPTION 'Webhook event identifier was reused with different event data';
+    END IF;
+    IF v_existing_event.processing_result <> 'unmatched' THEN RETURN 'duplicate'; END IF;
+    v_event_id := v_existing_event.id;
+    UPDATE public.razorpay_webhook_events
+      SET processing_result = 'processing', processed_at = NULL
+      WHERE id = v_event_id;
+  END IF;
   SELECT pa.* INTO v_attempt FROM public.payment_attempts pa
     WHERE pa.provider_name = 'razorpay' AND pa.provider_order_reference = p_order_reference
     ORDER BY pa.requested_at DESC LIMIT 1 FOR UPDATE;
@@ -707,7 +728,7 @@ BEGIN
     IF TG_TABLE_NAME = 'driver_documents' THEN v_entity_id := NEW.driver_id; v_entity_type := 'driver_document';
     ELSE v_entity_id := NEW.vehicle_id; v_entity_type := 'vehicle_document'; END IF;
     INSERT INTO public.audit_logs (actor_user_id, actor_role, action, entity_type, entity_id, after_data)
-    VALUES (NEW.reviewed_by, 'admin', v_entity_type || '.reviewed', v_entity_type, NEW.id,
+    VALUES (NEW.reviewed_by, 'police', v_entity_type || '.reviewed', v_entity_type, NEW.id,
       pg_catalog.jsonb_build_object('status', NEW.status, 'parent_id', v_entity_id));
   END IF;
   RETURN NEW;

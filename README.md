@@ -1,4 +1,4 @@
-﻿# PS-5 AutoPrepaid
+# PS-5 AutoPrepaid
 
 PS-5 is a district-level prepaid auto-rickshaw and traffic-police management project for Shivamogga. This repository contains the React web foundation, database migration source, Supabase Edge Function source, and project documentation. It is not a production deployment.
 
@@ -83,7 +83,7 @@ The Edge Function configuration and environment names are documented in [`docs/e
 | M9 | Append-only audit records and inspection-scoped police document grants |
 | M10 | Trusted backend workflow support, rate limiting, offer dispatch/expiry, webhook idempotency, document grants and audit support |
 
-These are SQL source files only. **M1-M10 have not been applied or tested against PostgreSQL.** Do not apply them to a hosted project without the required review and approval.
+M1 is recorded as applied in the linked hosted project's migration history. A read-only catalog comparison matched its columns, constraints, indexes, RLS policies, trigger/function definition, and effective table/column privileges to the M1 source. M2-M10 are listed as pending and have not been applied or tested against PostgreSQL. Their files remain migration source only; do not apply them to a hosted project without the required review and approval.
 
 ## Edge Functions
 
@@ -99,8 +99,8 @@ The tests cover crypto helper behavior, TypeScript syntax parsing, and SQL dolla
 
 ## Current implementation status and limitations
 
-- Web scaffold and role preview/authentication foundation exist; business workflows are not complete.
-- M1-M10 migration files and Edge Function source are present but have **not** been applied or PostgreSQL-tested. Edge Functions have **not** been deployed or runtime-tested.
+- Web has protected routes and dashboard workspaces for all four roles, RLS-scoped live reads, trusted Edge Function actions where contracts exist, and an explicitly local cross-role demo workflow. Several modules remain unavailable or blocked by backend deployment and policy decisions.
+- M1 is applied and recorded in hosted migration history; read-only catalog inspection matched the inspected M1 definitions to source. M2-M10 remain pending and have not been PostgreSQL-tested. Edge Functions have **not** been deployed or runtime-tested.
 - UPI order creation is disabled because payment must precede confirmation while the final fare category depends on actual backend-recorded ride-start time. The pricing/adjustment/capture policy is unresolved.
 - Ride completion is blocked pending an approved completion authority and passenger acknowledgement policy.
 - Routing, Supabase project secrets, Razorpay webhook secret, rate-limit values, QR issuer policy, document-grant duration, worker schedule and external notification providers are not configured.

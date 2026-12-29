@@ -6,14 +6,16 @@ This document describes the repository implementation and the configuration need
 
 | Function | Caller and scope |
 | --- | --- |
-| `driver-vehicle-admin` | Authenticated admin final driver/vehicle/document review and vehicle assignment; police review; driver availability. Database role is reloaded from `user_roles` for every request. |
-| `permit-qr` | Driver permit requests, police permit decisions and QR verification. Requests bind the driver's active vehicle assignment. QR issuance fails closed until the pending issuer-role policy is configured. Tokens are opaque; only SHA-256 hashes are stored. |
+| `driver-vehicle-admin` | Authenticated police driver/vehicle/document review; admin final driver/vehicle verification and vehicle assignment; driver availability. Database role is reloaded from `user_roles` for every request. |
+| `permit-qr` | Driver permit requests, police permit decisions and QR verification (police & passenger booking-bound). Requests bind the driver's active vehicle assignment. QR issuance fails closed until the pending issuer-role policy is configured. Tokens are opaque; only SHA-256 hashes are stored. |
 | `ride-booking` | Passenger booking. Route distance comes only from the configured trusted routing adapter; unavailable routing rejects the request and routes over 10 km are rejected. |
-| `ride-workflow` | Driver offer response, passenger offer confirmation/rejection, pre-confirmation cancellation, pickup OTP issuance and verification. Ride completion returns a pending-policy error. |
+| `ride-workflow` | Driver offer response, passenger offer confirmation/rejection, pre-confirmation cancellation, pickup OTP issuance/verification, and passenger-authorized assigned driver location lookup. Ride completion returns a pending-policy error. |
 | `payments` | Driver cash collection after a completed ride and passenger cash-payment disputes. UPI order creation returns a pending-policy error. |
 | `razorpay-webhook` | Public provider callback only. It verifies HMAC-SHA256 over the raw body using the webhook secret and deduplicates via the event ID. Only `payment.captured` and `payment.failed` update payment state. |
-| `citizen-services` | Passenger grievances and passenger/driver emergency reports. These endpoints record reports; they do not claim to dispatch emergency responders. |
+| `citizen-services` | Passenger grievances, grievance evidence metadata, passenger/driver emergency reports, profile updates, notification read markers, and post-ride feedback (completed rides only). Emergency endpoints do not claim to dispatch responders. |
 | `document-access` | Police inspection-scoped grants and revocation. It issues no public or signed document URLs; subsequent private Storage access is subject to the M9 grant policies. |
+| `admin-operations` | Administrator user directory/role/account management, fare policy proposals/activation (with authority reference), auto stand management, grievance/emergency assignment, and redacted operational oversight summaries. |
+| `police-operations` | Traffic police inspection logging, violation recording, enforcement action application (warnings/suspensions/restrictions — no automatic fines), and assigned grievance/emergency status updates. |
 | `ride-worker` | Scheduled dispatch/expiry worker authenticated with a separate shared worker secret. Invoke on a short recurring schedule; exact schedule is an operations setting. |
 
 Shared code in `_shared/` handles authentication, database role lookup, rate limits, request validation, opaque-token/OTP/HMAC utilities, notifications, routing, audit helper and dispatch.
@@ -56,7 +58,7 @@ Then exercise positive and negative role cases, expiry boundaries, duplicate web
 
 `supabase/config.toml` requires JWT verification for user-facing functions. The webhook and scheduler disable platform JWT verification because they use provider HMAC and the separate worker secret respectively. Never call the worker from browser code.
 
-No migration was applied, no function was deployed, no secrets were configured, and no live Razorpay or routing request was made.
+M1 was already recorded as applied before this implementation. No additional migration was applied, no function was deployed, no Edge Function secrets were configured, and no live Razorpay or routing request was made.
 
 ## Deliberately blocked or pending
 

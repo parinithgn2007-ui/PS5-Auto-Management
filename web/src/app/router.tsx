@@ -1,21 +1,36 @@
-import { createBrowserRouter, Navigate } from 'react-router-dom'
+import { createBrowserRouter, Navigate, type RouteObject } from 'react-router-dom'
 import { AppLayout } from '../components/layout/AppLayout'
-import { RoleOverview, SectionPlaceholder } from '../components/common/RolePlaceholder'
-import { roleConfig, roleNames } from '../types/navigation'
 import { ProtectedRoute } from '../components/common/ProtectedRoute'
+import { HomeRoute } from '../components/common/HomeRoute'
+import { ForgotPasswordPage } from '../pages/ForgotPasswordPage'
 import { LoginPage } from '../pages/LoginPage'
 import { PreviewPage } from '../pages/PreviewPage'
-import { HomeRoute } from '../components/common/HomeRoute'
+import { RegisterPage } from '../pages/RegisterPage'
+import { ResetPasswordPage } from '../pages/ResetPasswordPage'
+import { RoleWorkspacePage } from '../pages/RoleWorkspacePage'
+import { roleConfig, roleNames, type RoleKey } from '../types/navigation'
 
-const routes = roleNames.flatMap((role) => roleConfig[role].items.map((item, index) => ({
-  path: `/${role}${item.path ? `/${item.path}` : ''}`,
-  element: index === 0 ? <RoleOverview role={role} /> : <SectionPlaceholder />,
-})))
+const roleRoutes: RouteObject[] = roleNames.map((role) => ({
+  path: '/' + role,
+  element: <ProtectedRoute allowedRoles={[role]} />,
+  children: [{
+    element: <AppLayout />,
+    children: roleConfig[role].items.map((item, index) => ({
+      index: index === 0,
+      ...(index === 0 ? {} : { path: item.path }),
+      element: <RoleWorkspacePage role={role as RoleKey} section={item.path} />,
+    })),
+  }],
+}))
 
 export const router = createBrowserRouter([
   { path: '/', element: <HomeRoute /> },
   { path: '/login', element: <LoginPage /> },
+  { path: '/register', element: <RegisterPage /> },
+  { path: '/forgot-password', element: <ForgotPasswordPage /> },
+  { path: '/reset-password', element: <ResetPasswordPage /> },
   { path: '/preview/:role', element: <AppLayout />, children: [{ index: true, element: <PreviewPage /> }, { path: ':section', element: <PreviewPage /> }] },
-  { element: <ProtectedRoute />, children: [{ element: <AppLayout />, children: routes }] },
-  { path: '*', element: <Navigate to="/preview/passenger" replace /> },
+  { children: roleRoutes },
+  { path: '*', element: <Navigate to='/' replace /> },
 ])
+

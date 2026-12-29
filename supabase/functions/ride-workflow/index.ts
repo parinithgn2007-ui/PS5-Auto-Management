@@ -10,7 +10,7 @@ interface Body { action?: unknown; bookingId?: unknown; offerId?: unknown; reaso
 serve(async (request) => {
   const context = await authenticateRequest(request)
   const body = await readJson<Body>(request)
-  const action = requiredString(body.action, 'action', 24)
+  const action = requiredString(body.action, 'action', 32)
   const bookingId = body.bookingId === undefined ? null : requiredUuid(body.bookingId, 'bookingId')
 
   if (action === 'respond_offer') {
@@ -121,6 +121,35 @@ serve(async (request) => {
       })
     }
     return jsonResponse(request, 200, { ok: true, verified: data === true })
+  }
+
+  if (action === 'get_assigned_driver_location') {
+    requireRole(context, ['passenger'])
+    await enforceRateLimit(context, 'offer_response')
+    if (!bookingId) throw new AuthError('bookingId is required', 400)
+    const { data: booking, error: bookingError } = await context.db.from('ride_bookings')
+      .select('id,status,driver_id')
+      .eq('id', bookingId)
+      .eq('passenger_user_id', context.user.id)
+      .in('status', ['confirmed', 'in_progress'])
+      .maybeSingle()
+    if (bookingError || !booking || !booking.driver_id) {
+      throw new AuthError('Active confirmed or in-progress ride with an assigned driver was not found', 404)
+    }
+    const { data: presence, error: presenceError } = await context.db.from('driver_presence')
+      .select('driver_id,latitude,longitude,observed_at')
+      .eq('driver_id', booking.driver_id)
+      .maybeSingle()
+    if (presenceError) throw new AuthError('Driver location could not be retrieved', 503)
+    return jsonResponse(request, 200, {
+      ok: true,
+      location: presence ? {
+        driverId: presence.driver_id,
+        latitude: Number(presence.latitude),
+        longitude: Number(presence.longitude),
+        observedAt: presence.observed_at,
+      } : null,
+    })
   }
 
   if (action === 'complete_ride') {

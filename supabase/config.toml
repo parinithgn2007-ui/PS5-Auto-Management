@@ -21,8 +21,17 @@ verify_jwt = true
 [functions.document-access]
 verify_jwt = true
 
+[functions.admin-operations]
+verify_jwt = true
+
+[functions.police-operations]
+verify_jwt = true
+
 [functions.razorpay-webhook]
 verify_jwt = false
 
 [functions.ride-worker]
+verify_jwt = false
+
+[functions.register-account]
 verify_jwt = false

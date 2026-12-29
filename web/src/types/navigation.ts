@@ -15,7 +15,15 @@ export const roleNames: RoleKey[] = ['admin', 'police', 'driver', 'passenger']
 
 export const roleConfig: Record<RoleKey, RoleConfiguration> = {
   admin: { label: 'System Administrator', shortLabel: 'Administrator', items: [
-    { label: 'Overview', path: '' }, { label: 'User Management', path: 'users' }, { label: 'Driver & Vehicle Verification', path: 'verification' }, { label: 'Fare Configuration', path: 'fares' }, { label: 'Reports', path: 'reports' }, { label: 'Audit Logs', path: 'audit-logs' },
+    { label: 'Overview', path: '' },
+    { label: 'User Management', path: 'users' },
+    { label: 'Driver & Vehicle Verification', path: 'verification' },
+    { label: 'Fare Policy', path: 'fares' },
+    { label: 'Auto Stands', path: 'stands' },
+    { label: 'Rides & Payments', path: 'rides' },
+    { label: 'Complaints & Emergencies', path: 'cases' },
+    { label: 'Reports', path: 'reports' },
+    { label: 'Audit Logs', path: 'audit-logs' },
   ] },
   police: { label: 'Traffic Police Officer', shortLabel: 'Traffic Police', items: [
     { label: 'Overview', path: '' }, { label: 'Driver Verification', path: 'drivers' }, { label: 'Vehicle Verification', path: 'vehicles' }, { label: 'Night Permits', path: 'night-permits' }, { label: 'QR Verification', path: 'qr-verification' }, { label: 'Inspections & Violations', path: 'inspections' }, { label: 'Complaints', path: 'complaints' },

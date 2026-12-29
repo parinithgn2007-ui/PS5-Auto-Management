@@ -1,12 +1,16 @@
-﻿# Local environment files: keep real credentials out of version control.
+# Local environment files: keep real credentials out of version control.
 .env
+.env.local
 .env.*
 **/.env
+**/.env.local
 **/.env.*
 !.env.example
 !.env.sample
 !**/.env.example
 !**/.env.sample
+supabase-test-secrets.env
+supabase/.temp/
 
 # Private keys and certificates.
 *.pem
@@ -37,3 +41,5 @@ coverage/
 .idea/
 .DS_Store
 Thumbs.db
+
+supabase-test-secrets.env

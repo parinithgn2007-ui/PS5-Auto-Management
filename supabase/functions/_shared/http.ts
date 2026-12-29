@@ -63,10 +63,61 @@ export function requiredUuid(value: unknown, name: string): string {
   return text
 }
 
-export function safeRpcError(error: unknown): never {
-  const message = error instanceof Error ? error.message : ''
-  if (/active .* role|not found|not eligible|not reviewable|must be|cannot|allowed only|invalid|expired|no active approved/i.test(message)) {
+const INTEGRATION_TEST_PROJECT_REF = 'litpowfnuuxvriwcculs'
+
+function isTestDiagnosticEnv(): boolean {
+  const explicit = Deno.env.get('PS5_ROUTING_DIAGNOSTICS')?.trim().toLowerCase()
+  if (explicit === 'false' || explicit === '0') return false
+  if (explicit === 'true' || explicit === '1') return true
+  const envName = (Deno.env.get('PS5_ENV') ?? Deno.env.get('PS5_ENVIRONMENT') ?? '').trim().toLowerCase()
+  if (envName === 'test' || envName === 'integration_test' || envName === 'integration-test') return true
+  const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().toLowerCase() ?? ''
+  return supabaseUrl.startsWith(`https://${INTEGRATION_TEST_PROJECT_REF}.`)
+    || supabaseUrl.startsWith('http://localhost')
+    || supabaseUrl.startsWith('http://127.0.0.1')
+}
+
+export function extractRpcErrorDetails(error: unknown): { message: string; code: string | null } {
+  if (error instanceof Error) {
+    return { message: error.message, code: null }
+  }
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>
+    return {
+      message: typeof record.message === 'string' ? record.message : '',
+      code: typeof record.code === 'string' && record.code.trim() ? record.code.trim().slice(0, 32) : null,
+    }
+  }
+  return { message: '', code: null }
+}
+
+const SAFE_RPC_MESSAGE_PATTERN =
+  /active .* role|not found|not eligible|not reviewable|must be|cannot|allowed only|invalid|expired|no active approved|photograph|required before|complete your driver|idempotency key was already used/i
+
+export function safeRpcError(error: unknown, stage?: string): never {
+  const { message, code } = extractRpcErrorDetails(error)
+  if (code === '23505' && /ride_bookings_one_active_per_passenger_uidx/i.test(message)) {
+    throw new AuthError('You already have an active ride booking; cancel or complete it before booking another ride', 409)
+  }
+  if (code === '23505' && /user_roles_one_active_role_per_user_idx/i.test(message)) {
+    throw new AuthError('A role update for this user is already active or in progress; refresh and retry', 409)
+  }
+  if (code === '23505' && /idempotency_key/i.test(message)) {
+    throw new AuthError('Duplicate booking request key; retry with a new booking request', 409)
+  }
+  if (SAFE_RPC_MESSAGE_PATTERN.test(message)) {
     throw new AuthError(message.slice(0, 240), 409)
   }
-  throw new AuthError('The requested state change could not be completed', 409)
+  console.error('PS-5 RPC rejected request', {
+    stage: stage ?? 'rpc',
+    sqlstate: code,
+    matchedSafeRule: false,
+  })
+  const baseMessage = 'The requested state change could not be completed'
+  if (isTestDiagnosticEnv()) {
+    const safeStage = (stage ?? 'rpc').replace(/[^a-zA-Z0-9_-]/g, '')
+    const safeCode = (code ?? 'unknown').replace(/[^a-zA-Z0-9_-]/g, '')
+    throw new AuthError(`${baseMessage} [rpc_diag: stage=${safeStage}; code=${safeCode}]`, 409)
+  }
+  throw new AuthError(baseMessage, 409)
 }
