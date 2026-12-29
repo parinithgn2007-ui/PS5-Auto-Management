@@ -164,6 +164,6 @@ serve(async (request) => {
     default:
       return jsonResponse(request, 400, { error: 'Unsupported operation' })
   }
-  if (result.error) safeRpcError(result.error)
+  if (result.error) safeRpcError(result.error, action)
   return jsonResponse(request, 200, { ok: true, result: result.data })
 })

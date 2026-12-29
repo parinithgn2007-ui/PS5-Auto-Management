@@ -32,4 +32,12 @@ function validateConfiguration(value: string | undefined, normalizedUrl: string 
 
 export const supabaseConfigurationError = validateConfiguration(supabaseUrl, normalizedSupabaseUrl, supabaseAnonKey)
 
-export const supabase = supabaseConfigurationError ? null : createClient(normalizedSupabaseUrl!, supabaseAnonKey!)
+export const supabase = supabaseConfigurationError
+  ? null
+  : createClient(normalizedSupabaseUrl!, supabaseAnonKey!, {
+      auth: {
+        autoRefreshToken: true,
+        persistSession: true,
+        detectSessionInUrl: true,
+      },
+    })

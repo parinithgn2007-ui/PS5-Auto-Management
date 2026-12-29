@@ -54,7 +54,7 @@ serve(async (request) => {
         p_outcome: requiredString(body.outcome, 'outcome', 32),
         p_notes: optionalText(body.notes, 2000),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'police_create_inspection')
       return jsonResponse(request, 201, { ok: true, inspection: result.data })
 
     case 'record_violation':
@@ -65,7 +65,7 @@ serve(async (request) => {
         p_category: requiredString(body.category, 'category', 80),
         p_description: requiredString(body.description, 'description', 2000),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'police_record_violation')
       return jsonResponse(request, 201, { ok: true, violation: result.data })
 
     case 'apply_enforcement_action': {
@@ -83,7 +83,7 @@ serve(async (request) => {
         p_reason: requiredString(body.reason, 'reason', 2000),
         p_ends_at: endsAt ? endsAt.toISOString() : null,
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'police_apply_enforcement_action')
       return jsonResponse(request, 201, { ok: true, enforcementAction: result.data })
     }
 
@@ -95,7 +95,7 @@ serve(async (request) => {
         p_status: requiredString(body.status, 'status', 32),
         p_note: optionalText(body.note, 2000),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'police_update_assigned_grievance')
       return jsonResponse(request, 200, { ok: true, grievance: result.data })
 
     case 'update_assigned_emergency':
@@ -105,7 +105,7 @@ serve(async (request) => {
         p_emergency_id: requiredUuid(body.emergencyId, 'emergencyId'),
         p_status: requiredString(body.status, 'status', 32),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'police_update_assigned_emergency')
       return jsonResponse(request, 200, { ok: true, emergency: result.data })
 
     default:

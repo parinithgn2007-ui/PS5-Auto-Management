@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Session } from '@supabase/supabase-js'
-import { extractEdgeFunctionError } from '../components/common/edge-function-utils'
+import {
+  extractEdgeFunctionError,
+  isSessionExpiredErrorText,
+  isSessionTokenExpiringSoon,
+  refreshAccessTokenDeduped,
+  SESSION_EXPIRED_MESSAGE,
+  setSessionExpiredHandler,
+} from '../components/common/edge-function-utils'
 import { supabase, supabaseConfigurationError } from '../lib/supabase'
 import { roleNames, type RoleKey } from '../types/navigation'
 import type { AuthState, Profile } from '../types/auth'
@@ -19,6 +26,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   })
   const [authError, setAuthError] = useState<string | null>(null)
   const identityVersion = useRef(0)
+  const handlingExpiryRef = useRef(false)
+
+  const handleExpiredSession = useCallback(async (reason = SESSION_EXPIRED_MESSAGE) => {
+    if (handlingExpiryRef.current) return
+    handlingExpiryRef.current = true
+    ++identityVersion.current
+    try {
+      await supabase?.auth.signOut({ scope: 'local' }).catch(() => undefined)
+    } finally {
+      setState({
+        user: null,
+        role: null,
+        profile: null,
+        loading: false,
+        passwordRecovery: false,
+        configurationError: supabaseConfigurationError,
+        identityIssue: null,
+        identityError: null,
+      })
+      setAuthError(reason)
+    }
+  }, [])
 
   const loadIdentity = useCallback(async (session: Session | null, version?: number, recoveryOverride?: boolean) => {
     const requestVersion = version ?? ++identityVersion.current
@@ -36,16 +65,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       return
     }
-    setState((current) => ({
-      user: session.user,
-      role: null,
-      profile: null,
-      loading: true,
-      passwordRecovery: recoveryOverride ?? current.passwordRecovery,
-      configurationError: null,
-      identityIssue: null,
-      identityError: null,
-    }))
+    handlingExpiryRef.current = false
+    setState((current) => {
+      const sameActiveUser = current.user?.id === session.user.id && current.role !== null && !current.identityIssue
+      if (sameActiveUser) {
+        return {
+          ...current,
+          user: session.user,
+          loading: false,
+          passwordRecovery: recoveryOverride ?? current.passwordRecovery,
+        }
+      }
+      return {
+        user: session.user,
+        role: null,
+        profile: null,
+        loading: true,
+        passwordRecovery: recoveryOverride ?? current.passwordRecovery,
+        configurationError: null,
+        identityIssue: null,
+        identityError: null,
+      }
+    })
     try {
       const [profileResult, roleResult] = await Promise.all([
         supabase.from('profiles')
@@ -111,43 +152,115 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    setSessionExpiredHandler(handleExpiredSession)
+    return () => { setSessionExpiredHandler(null) }
+  }, [handleExpiredSession])
+
+  useEffect(() => {
     if (!supabase) {
       return
     }
+    const client = supabase
     let active = true
     const initialVersion = ++identityVersion.current
-    void supabase.auth.getSession().then(({ data, error }) => {
-      if (!active || initialVersion !== identityVersion.current) return
-      if (error) {
+
+    const restoreSession = async () => {
+      try {
+        const { data, error } = await client.auth.getSession()
+        if (!active || initialVersion !== identityVersion.current) return
+        if (error) {
+          if (isSessionExpiredErrorText(error.message)) {
+            await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
+            return
+          }
+          setState((current) => ({
+            ...current,
+            loading: false,
+            identityIssue: 'data_unavailable',
+            identityError: 'The saved Supabase session could not be restored. Sign in again or retry.',
+          }))
+          return
+        }
+
+        let activeSession = data.session
+        if (activeSession && isSessionTokenExpiringSoon(activeSession)) {
+          const freshToken = await refreshAccessTokenDeduped(client)
+          if (!active || initialVersion !== identityVersion.current) return
+          if (!freshToken) {
+            await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
+            return
+          }
+          const refreshed = await client.auth.getSession()
+          activeSession = refreshed.data.session
+        }
+
+        if (activeSession) {
+          const { error: userError } = await client.auth.getUser()
+          if (!active || initialVersion !== identityVersion.current) return
+          if (userError && (userError.status === 401 || userError.status === 403 || isSessionExpiredErrorText(userError.message))) {
+            const freshToken = await refreshAccessTokenDeduped(client)
+            if (!active || initialVersion !== identityVersion.current) return
+            if (!freshToken) {
+              await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
+              return
+            }
+            const refreshed = await client.auth.getSession()
+            activeSession = refreshed.data.session
+          }
+        }
+
+        if (active && initialVersion === identityVersion.current) {
+          void loadIdentity(activeSession, initialVersion)
+        }
+      } catch (error: unknown) {
+        if (!active || initialVersion !== identityVersion.current) return
+        console.error('PS-5 session restoration failed', error)
         setState((current) => ({
           ...current,
           loading: false,
           identityIssue: 'data_unavailable',
-          identityError: 'The saved Supabase session could not be restored. Sign in again or retry.',
+          identityError: 'The saved Supabase session could not be restored. Check the connection and retry.',
         }))
-        return
       }
-      void loadIdentity(data.session, initialVersion)
-    }).catch((error: unknown) => {
-      if (!active || initialVersion !== identityVersion.current) return
-      console.error('PS-5 session restoration failed', error)
-      setState((current) => ({
-        ...current,
-        loading: false,
-        identityIssue: 'data_unavailable',
-        identityError: 'The saved Supabase session could not be restored. Check the connection and retry.',
-      }))
-    })
-    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+    }
+
+    void restoreSession()
+
+    const { data: listener } = client.auth.onAuthStateChange((event, session) => {
       const version = ++identityVersion.current
       const recovery = event === 'PASSWORD_RECOVERY' ? true : event === 'SIGNED_OUT' ? false : undefined
       // Leave Supabase's auth callback before querying tables to avoid re-entering its auth lock.
       window.setTimeout(() => {
-        if (active) void loadIdentity(session, version, recovery)
+        if (!active) return
+        if (event === 'SIGNED_OUT') {
+          void loadIdentity(null, version, false)
+          return
+        }
+        void loadIdentity(session, version, recovery)
       }, 0)
     })
-    return () => { active = false; listener.subscription.unsubscribe() }
-  }, [loadIdentity])
+
+    const onStorageSync = (event: StorageEvent) => {
+      if (!active || !event.key || !event.key.includes('-auth-token')) return
+      if (event.newValue === null) {
+        void handleExpiredSession('You were signed out in another tab. Sign in again to continue.')
+        return
+      }
+      const version = ++identityVersion.current
+      void client.auth.getSession().then(({ data }) => {
+        if (active && version === identityVersion.current) {
+          void loadIdentity(data.session, version)
+        }
+      })
+    }
+    window.addEventListener('storage', onStorageSync)
+
+    return () => {
+      active = false
+      listener.subscription.unsubscribe()
+      window.removeEventListener('storage', onStorageSync)
+    }
+  }, [handleExpiredSession, loadIdentity])
 
   const clearAuthError = useCallback(() => setAuthError(null), [])
 
@@ -261,19 +374,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!supabase) return
     try {
       const { error } = await supabase.auth.signOut()
-      if (error) setAuthError(error.message)
+      if (error) {
+        await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined)
+      }
+      await loadIdentity(null, undefined, false)
     } catch {
-      setAuthError('Supabase could not complete sign-out. Retry when the connection is available.')
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => undefined)
+      await loadIdentity(null, undefined, false)
     }
-  }, [])
+  }, [loadIdentity])
 
   const refreshIdentity = useCallback(async () => {
     setAuthError(null)
     if (!supabase) return
     try {
       const { data, error } = await supabase.auth.getSession()
-      if (error) throw error
-      await loadIdentity(data.session)
+      if (error) {
+        if (isSessionExpiredErrorText(error.message)) {
+          await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
+          return
+        }
+        throw error
+      }
+      let activeSession = data.session
+      if (activeSession && isSessionTokenExpiringSoon(activeSession)) {
+        const freshToken = await refreshAccessTokenDeduped(supabase)
+        if (!freshToken) {
+          await handleExpiredSession(SESSION_EXPIRED_MESSAGE)
+          return
+        }
+        activeSession = (await supabase.auth.getSession()).data.session
+      }
+      await loadIdentity(activeSession)
     } catch {
       setState((current) => ({
         ...current,
@@ -282,7 +414,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         identityError: 'Supabase could not refresh your account access. Check the connection and retry.',
       }))
     }
-  }, [loadIdentity])
+  }, [handleExpiredSession, loadIdentity])
 
   const value = useMemo(
     () => ({ ...state, signIn, signUp, resetPassword, updatePassword, signOut, refreshIdentity, clearAuthError, authError }),

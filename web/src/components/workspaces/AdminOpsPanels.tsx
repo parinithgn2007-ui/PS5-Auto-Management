@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from '../../lib/supabase'
 import { AdminCharts, type OperationalSummary } from '../common/AdminCharts'
-import { extractEdgeFunctionError, summarizeActionResponse } from '../common/edge-function-utils'
+import { invokeAuthenticatedEdgeFunction, summarizeActionResponse } from '../common/edge-function-utils'
 import { LiveMapPanel, type MapStand } from '../common/LiveMapPanel'
 
 interface UserRow {
@@ -17,9 +17,9 @@ interface UserRow {
 
 async function invokeAdminOp(body: Record<string, unknown>) {
   if (!supabase) throw new Error('Supabase configuration is unavailable.')
-  const { data, error } = await supabase.functions.invoke('admin-operations', { body })
-  if (error) throw new Error(await extractEdgeFunctionError(error))
-  return (data ?? {}) as Record<string, unknown>
+  const result = await invokeAuthenticatedEdgeFunction(supabase, 'admin-operations', body)
+  if (result.error) throw new Error(result.errorMessage || 'Admin operation failed.')
+  return (result.data ?? {}) as Record<string, unknown>
 }
 
 export function AdminUsersPanel({ onCompleted }: { onCompleted: () => void }) {

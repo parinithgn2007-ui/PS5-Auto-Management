@@ -1,3 +1,155 @@
+export const SESSION_EXPIRED_MESSAGE = 'Your Supabase session has expired. Please sign in again.'
+
+const TOKEN_EXPIRY_BUFFER_MS = 30_000
+const SESSION_INVALID_PATTERN = /supabase session is invalid or expired|valid bearer session is required|invalid jwt|jwt expired|session_not_found|refresh_token_not_found|invalid_grant/i
+
+export interface AuthSessionLike {
+  access_token?: string | null
+  refresh_token?: string | null
+  expires_at?: number | null
+}
+
+export interface EdgeFunctionClient {
+  auth: {
+    getSession: () => Promise<{ data: { session: AuthSessionLike | null }; error: unknown }>
+    refreshSession: () => Promise<{ data: { session: AuthSessionLike | null }; error: unknown }>
+  }
+  functions: {
+    invoke: (
+      functionName: string,
+      options: { body: Record<string, unknown>; headers?: Record<string, string> },
+    ) => Promise<{ data: unknown; error: unknown }>
+  }
+}
+
+let sessionExpiredHandler: ((reason?: string) => void | Promise<void>) | null = null
+let inFlightRefreshPromise: Promise<string | null> | null = null
+
+export function setSessionExpiredHandler(handler: ((reason?: string) => void | Promise<void>) | null): void {
+  sessionExpiredHandler = handler
+}
+
+export function isSessionExpiredErrorText(message: string | null | undefined): boolean {
+  return Boolean(message && SESSION_INVALID_PATTERN.test(message))
+}
+
+function decodeJwtExpirySeconds(accessToken: string): number | null {
+  try {
+    const parts = accessToken.split('.')
+    if (parts.length !== 3) return null
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const jsonText = typeof atob === 'function' ? atob(padded) : ''
+    if (!jsonText) return null
+    const payload: unknown = JSON.parse(jsonText)
+    if (isRecord(payload) && typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      return payload.exp
+    }
+  } catch {
+    // Ignore malformed JWT segments; server remains authoritative.
+  }
+  return null
+}
+
+export function isSessionTokenExpiringSoon(
+  session: AuthSessionLike | null | undefined,
+  nowMs = Date.now(),
+  bufferMs = TOKEN_EXPIRY_BUFFER_MS,
+): boolean {
+  if (!session?.access_token) return true
+  const expiresAtSec = typeof session.expires_at === 'number' && Number.isFinite(session.expires_at)
+    ? session.expires_at
+    : decodeJwtExpirySeconds(session.access_token)
+  if (expiresAtSec === null) return false
+  return expiresAtSec * 1000 <= nowMs + bufferMs
+}
+
+export async function refreshAccessTokenDeduped(client: EdgeFunctionClient): Promise<string | null> {
+  if (!inFlightRefreshPromise) {
+    inFlightRefreshPromise = client.auth
+      .refreshSession()
+      .then(({ data, error }) => {
+        if (error || !data.session?.access_token) return null
+        return data.session.access_token
+      })
+      .catch(() => null)
+      .finally(() => {
+        inFlightRefreshPromise = null
+      })
+  }
+  return await inFlightRefreshPromise
+}
+
+async function getValidAccessToken(client: EdgeFunctionClient, forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh) {
+    try {
+      const { data, error } = await client.auth.getSession()
+      if (!error && data.session?.access_token && !isSessionTokenExpiringSoon(data.session)) {
+        return data.session.access_token
+      }
+    } catch {
+      // Fall through to deduped refresh attempt.
+    }
+  }
+  return await refreshAccessTokenDeduped(client)
+}
+
+function getHttpErrorStatus(error: unknown): number | null {
+  if (!isRecord(error) || !('context' in error)) return null
+  const context = error.context
+  if (isRecord(context) && typeof context.status === 'number') return context.status
+  return null
+}
+
+export async function invokeAuthenticatedEdgeFunction(
+  client: EdgeFunctionClient,
+  functionName: string,
+  body: Record<string, unknown>,
+): Promise<{ data: unknown; error: unknown; errorMessage: string | null; sessionExpired: boolean; httpStatus: number | null }> {
+  const token = await getValidAccessToken(client, false)
+  if (!token) {
+    await sessionExpiredHandler?.(SESSION_EXPIRED_MESSAGE)
+    return { data: null, error: new Error(SESSION_EXPIRED_MESSAGE), errorMessage: SESSION_EXPIRED_MESSAGE, sessionExpired: true, httpStatus: 401 }
+  }
+
+  const first = await client.functions.invoke(functionName, {
+    body,
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  if (!first.error) {
+    return { data: first.data, error: null, errorMessage: null, sessionExpired: false, httpStatus: 200 }
+  }
+
+  const firstMessage = await extractEdgeFunctionError(first.error)
+  const firstStatus = getHttpErrorStatus(first.error)
+  if (firstStatus !== 401 && !isSessionExpiredErrorText(firstMessage)) {
+    return { data: null, error: first.error, errorMessage: firstMessage, sessionExpired: false, httpStatus: firstStatus }
+  }
+
+  // Retry once after forcing a single deduplicated refresh-token exchange.
+  const refreshedToken = await getValidAccessToken(client, true)
+  if (!refreshedToken) {
+    await sessionExpiredHandler?.(SESSION_EXPIRED_MESSAGE)
+    return { data: null, error: new Error(SESSION_EXPIRED_MESSAGE), errorMessage: SESSION_EXPIRED_MESSAGE, sessionExpired: true, httpStatus: 401 }
+  }
+
+  const retry = await client.functions.invoke(functionName, {
+    body,
+    headers: { Authorization: `Bearer ${refreshedToken}` },
+  })
+  if (!retry.error) {
+    return { data: retry.data, error: null, errorMessage: null, sessionExpired: false, httpStatus: 200 }
+  }
+
+  const retryMessage = await extractEdgeFunctionError(retry.error)
+  const retryStatus = getHttpErrorStatus(retry.error)
+  if (retryStatus === 401 || isSessionExpiredErrorText(retryMessage)) {
+    await sessionExpiredHandler?.(SESSION_EXPIRED_MESSAGE)
+    return { data: null, error: new Error(SESSION_EXPIRED_MESSAGE), errorMessage: SESSION_EXPIRED_MESSAGE, sessionExpired: true, httpStatus: 401 }
+  }
+  return { data: null, error: retry.error, errorMessage: retryMessage, sessionExpired: false, httpStatus: retryStatus }
+}
+
 export function createClientUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()

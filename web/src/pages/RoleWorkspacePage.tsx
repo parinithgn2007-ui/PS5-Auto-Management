@@ -4,7 +4,7 @@ import { useAuth } from '../auth/useAuth'
 import { useDriverGpsPublisher } from '../hooks/useDriverGpsPublisher'
 import { useRoleRealtime } from '../hooks/useRoleRealtime'
 import { DemoWorkflow } from '../components/common/DemoWorkflow'
-import { createClientUuid, extractEdgeFunctionError, summarizeActionResponse } from '../components/common/edge-function-utils'
+import { createClientUuid, extractEdgeFunctionError, invokeAuthenticatedEdgeFunction, summarizeActionResponse } from '../components/common/edge-function-utils'
 import { FareDesignReference } from '../components/common/FareDesignReference'
 import { LiveMetrics, LiveRecords } from '../components/common/LiveData'
 import { LiveMapPanel, type MapStand } from '../components/common/LiveMapPanel'
@@ -12,6 +12,7 @@ import { QrCameraScanner, QrTokenDisplay } from '../components/common/QrTools'
 import { getLiveSources } from '../components/common/role-data'
 import { AdminCasesPanel, AdminFarePolicyPanel, AdminReportsPanel, AdminRidesOversightPanel, AdminStandsPanel, AdminUsersPanel } from '../components/workspaces/AdminOpsPanels'
 import { ComplaintEvidenceUploadPanel, DriverDocumentsUploadPanel, DriverProfilePhotoSection, DriverProfileVehiclePanel, PassengerFeedbackPanel, PassengerProfilePanel, PrivateDocumentViewerButton, PrivatePhotoPreview } from '../components/workspaces/OnboardingAndStoragePanels'
+import { PassengerBookingPanel } from '../components/workspaces/PassengerBookingPanel'
 import { PoliceComplaintsPanel, PoliceEnforcementPanel } from '../components/workspaces/PoliceOpsPanels'
 import { supabase } from '../lib/supabase'
 import { roleConfig, type RoleKey } from '../types/navigation'
@@ -116,7 +117,6 @@ function WorkflowActions({
   driverVerified: boolean | null
 }) {
   const [message, setMessage] = useState('')
-  const [issuedOtp, setIssuedOtp] = useState<string | null>(null)
   const [issuedQrToken, setIssuedQrToken] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [bookingRequestKey, setBookingRequestKey] = useState(createClientUuid)
@@ -135,15 +135,15 @@ function WorkflowActions({
     setBusy(true)
     setMessage('')
     try {
-      const { data, error } = await supabase.functions.invoke(functionName, { body })
-      if (error) {
-        const detail = await extractEdgeFunctionError(error)
-        setMessage('Request did not complete: ' + detail)
+      const result = await invokeAuthenticatedEdgeFunction(supabase, functionName, body)
+      if (result.error) {
+        if (result.sessionExpired) setDriverGpsEnabled(false)
+        setMessage('Request did not complete: ' + (result.errorMessage || 'Operation failed.'))
         return
       }
+      const data = result.data
       if (typeof data === 'object' && data !== null) {
         const payload = data as Record<string, unknown>
-        if (typeof payload.pickupOtp === 'string') setIssuedOtp(payload.pickupOtp)
         if (typeof payload.token === 'string') setIssuedQrToken(payload.token)
       }
       setMessage('Operation completed: ' + summarizeActionResponse(data))
@@ -317,9 +317,12 @@ function WorkflowActions({
       {button(driverGpsEnabled ? 'Live GPS sharing active (30s)' : 'Go online with live GPS (30s updates)', () => {
         if (driverVerified === false) { setMessage('Your driver profile must be verified (active) before going online.'); return }
         if (!navigator.geolocation) { setMessage('This browser does not provide geolocation.'); return }
-        setDriverGpsEnabled(true)
         navigator.geolocation.getCurrentPosition(
-          (position) => void run('driver-vehicle-admin', { action: 'driver_presence', online: true, latitude: position.coords.latitude, longitude: position.coords.longitude }),
+          (position) => void run(
+            'driver-vehicle-admin',
+            { action: 'driver_presence', online: true, latitude: position.coords.latitude, longitude: position.coords.longitude },
+            () => setDriverGpsEnabled(true),
+          ),
           () => { setDriverGpsEnabled(false); setMessage('Location permission was unavailable or denied. Driver availability was not changed.') },
           { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
         )
@@ -452,41 +455,6 @@ function WorkflowActions({
       <p className='desk-help'>Trusted routing rejects unavailable routes and actual road routes over 10 km. This browser never calculates fares.</p>
     </>
   }
-  else if (role === 'passenger' && section === 'bookings') panel = <>
-    {input('bookingId', 'Booking UUID', 'Click Use ID on a booking row')}
-    {input('offerId', 'Accepted offer UUID', 'Click Use ID on a driver offer row')}
-    <div className='desk-subdivider' />
-    <QrCameraScanner
-      label='Verify assigned driver QR before confirmation'
-      disabled={busy}
-      onTokenDetected={(token) => {
-        setField('qrToken', token)
-        if (!field('bookingId').trim()) {
-          setMessage('Select your booking UUID first, then submit the scanned QR token.')
-          return
-        }
-        void run('permit-qr', { action: 'verify_passenger_qr', bookingId: field('bookingId').trim(), token })
-      }}
-    />
-    {input('qrToken', 'Driver opaque QR token (manual fallback)', 'Scan or paste assigned driver QR token')}
-    <div className='desk-action-row'>
-      {button('Verify driver QR with backend', () => submit('permit-qr', { action: 'verify_passenger_qr', bookingId: field('bookingId').trim(), token: field('qrToken').trim() }, ['bookingId', 'qrToken'], ['bookingId']), true)}
-    </div>
-    <div className='desk-subdivider' />
-    <div className='desk-action-row'>
-      {button('Confirm accepted driver', () => submit('ride-workflow', { action: 'confirm_offer', bookingId: field('bookingId').trim(), offerId: field('offerId').trim() }, ['bookingId', 'offerId'], ['bookingId', 'offerId']))}
-      {button('Reject this driver and request next offer', () => submit('ride-workflow', { action: 'reject_offer', bookingId: field('bookingId').trim(), offerId: field('offerId').trim() }, ['bookingId', 'offerId'], ['bookingId', 'offerId']), true)}
-      {button('Issue pickup OTP', () => submit('ride-workflow', { action: 'issue_pickup_otp', bookingId: field('bookingId').trim() }, ['bookingId'], ['bookingId']))}
-    </div>
-    {issuedOtp && <div className='desk-otp-callout' role='status'><strong>Active pickup OTP (share only at pickup)</strong><code>{issuedOtp}</code><span>Expires in 5 minutes · max 5 incorrect driver attempts.</span></div>}
-    <div className='desk-subdivider' />
-    {input('cancelReason', 'Cancellation reason')}
-    <div className='desk-action-row'>
-      {button('Cancel booking before driver acceptance', () => submit('ride-workflow', { action: 'cancel', bookingId: field('bookingId').trim(), reason: field('cancelReason') }, ['bookingId', 'cancelReason'], ['bookingId']), true)}
-      <button className='desk-button desk-button-secondary' type='button' disabled title='UPI is disabled pending approved fare timing policy'>UPI order unavailable</button>
-    </div>
-    <p className='desk-help'>UPI creation is blocked by fare timing policy (`upi_fare_timing_policy_pending`). Cash remains pending until ride completion and collection can proceed.</p>
-  </>
   else if (role === 'passenger' && section === 'complaints') panel = <>
     {input('bookingId', 'Optional related booking UUID')}
     <label className='desk-field'>Complaint category<select value={field('category') || 'other'} onChange={(event) => setField('category', event.target.value)}>{['driver_behaviour','overcharging','unsafe_driving','refusal','permit_qr_issue','other'].map((value) => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}</select></label>
@@ -551,6 +519,7 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
   const [loadedRows, setLoadedRows] = useState<Record<string, Record<string, unknown>[]>>({})
   const [pickTarget, setPickTarget] = useState<'pickup' | 'dropoff' | null>(null)
   const [driverGpsEnabled, setDriverGpsEnabled] = useState(false)
+  const [driverGpsNotice, setDriverGpsNotice] = useState('')
   const [assignedDriverLoc, setAssignedDriverLoc] = useState<{ bookingId: string; lat: number; lon: number; observedAt?: string } | null>(null)
 
   const scopeKey = `${role}:${section}`
@@ -595,9 +564,20 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     return Boolean(row && row.status === 'active')
   }, [role, loadedRows.drivers])
 
+  const updateDriverGpsEnabled = useCallback((next: boolean) => {
+    if (next) setDriverGpsNotice('')
+    setDriverGpsEnabled(next)
+  }, [])
+
+  const handleDriverGpsRejected = useCallback((reason: string) => {
+    setDriverGpsEnabled(false)
+    setDriverGpsNotice(reason)
+  }, [])
+
   const driverGpsStatus = useDriverGpsPublisher({
     enabled: effectiveMode === 'live' && role === 'driver' && driverGpsEnabled && driverVerified !== false,
     activeRide: driverActiveRide,
+    onRejected: handleDriverGpsRejected,
   })
 
   const activeBookingForStepper = useMemo(() => {
@@ -617,10 +597,12 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     let active = true
     const fetchDriverLocation = async () => {
       try {
-        const { data, error } = await client.functions.invoke('ride-workflow', {
-          body: { action: 'get_assigned_driver_location', bookingId },
+        const result = await invokeAuthenticatedEdgeFunction(client, 'ride-workflow', {
+          action: 'get_assigned_driver_location',
+          bookingId,
         })
-        if (!active || error) return
+        if (!active || result.error) return
+        const data = result.data
         const loc = (data as { location?: { latitude?: number; longitude?: number; observedAt?: string } | null } | null)?.location
         if (loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
           setAssignedDriverLoc({ bookingId, lat: loc.latitude, lon: loc.longitude, observedAt: loc.observedAt })
@@ -806,6 +788,12 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     )}
     {effectiveMode === 'live' && section && (
       <div className='desk-stack'>
+        {role === 'driver' && driverGpsNotice && (
+          <div className='desk-inline-error' role='alert'>
+            <strong>Live GPS sharing stopped</strong>
+            <span>{driverGpsNotice}</span>
+          </div>
+        )}
         <LiveRecords key={`${role}:${section}`} items={sources} refreshToken={recordsVersion} onSelectRow={handleSelectRow} onRowsLoaded={setLoadedRows} selectedId={selectedRowId} />
         <WorkflowActions
           key={`${role}:${section}`}
@@ -817,7 +805,7 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
           pickTarget={pickTarget}
           setPickTarget={setPickTarget}
           driverGpsEnabled={driverGpsEnabled}
-          setDriverGpsEnabled={setDriverGpsEnabled}
+          setDriverGpsEnabled={updateDriverGpsEnabled}
           driverGpsStatus={driverGpsStatus}
           selectedDoc={selectedDoc}
           driverVerified={driverVerified}
@@ -836,6 +824,13 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
           <DriverProfilePhotoSection existingPhotoRow={driverPhotoRow} onCompleted={triggerRefresh} />
           <DriverDocumentsUploadPanel selectedVehicleId={selectedTable === 'vehicles' ? selectedRowId : ''} hasDriverPhotograph={hasDriverPhotograph} onCompleted={triggerRefresh} />
         </>}
+        {role === 'passenger' && section === 'bookings' && (
+          <PassengerBookingPanel
+            selectedBookingId={selectedTable === 'ride_bookings' ? selectedRowId : undefined}
+            refreshToken={recordsVersion}
+            onCompleted={triggerRefresh}
+          />
+        )}
         {role === 'passenger' && section === 'profile' && <PassengerProfilePanel onCompleted={triggerRefresh} />}
         {role === 'passenger' && section === 'complaints' && <ComplaintEvidenceUploadPanel selectedGrievanceId={selectedTable === 'grievances' ? selectedRowId : ''} onCompleted={triggerRefresh} />}
         {role === 'passenger' && section === 'history' && <PassengerFeedbackPanel selectedBookingId={selectedTable === 'ride_bookings' ? selectedRowId : ''} onCompleted={triggerRefresh} />}

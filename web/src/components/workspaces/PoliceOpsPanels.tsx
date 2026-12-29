@@ -1,12 +1,12 @@
 import { useState } from 'react'
 import { supabase } from '../../lib/supabase'
-import { extractEdgeFunctionError, summarizeActionResponse } from '../common/edge-function-utils'
+import { invokeAuthenticatedEdgeFunction, summarizeActionResponse } from '../common/edge-function-utils'
 
 async function invokePoliceOp(body: Record<string, unknown>) {
   if (!supabase) throw new Error('Supabase configuration is unavailable.')
-  const { data, error } = await supabase.functions.invoke('police-operations', { body })
-  if (error) throw new Error(await extractEdgeFunctionError(error))
-  return (data ?? {}) as Record<string, unknown>
+  const result = await invokeAuthenticatedEdgeFunction(supabase, 'police-operations', body)
+  if (result.error) throw new Error(result.errorMessage || 'Police operation failed.')
+  return (result.data ?? {}) as Record<string, unknown>
 }
 
 export function PoliceEnforcementPanel({

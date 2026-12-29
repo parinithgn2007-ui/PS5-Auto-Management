@@ -133,3 +133,47 @@ test('police role provisioning stays Admin-only with one-active-role constraint 
   assert.match(m11, /CREATE OR REPLACE FUNCTION public\.admin_set_user_role[\s\S]*?REVOKE ALL ON FUNCTION public\.admin_set_user_role\(uuid, uuid, text\) FROM PUBLIC, anon, authenticated;[\s\S]*?GRANT EXECUTE ON FUNCTION public\.admin_set_user_role\(uuid, uuid, text\) TO service_role;/i)
   assert.doesNotMatch(adminPanels, /\.from\([^)]*user_roles[^)]*\)\.(insert|update|upsert|delete)\(/i)
 })
+
+test('every authored SQL RAISE EXCEPTION business rule surfaces clearly via safeRpcError and every safeRpcError call names a stage', async () => {
+  const { safeRpcError } = await loadHttpModule()
+  const projectRoot = path.resolve(import.meta.dirname, '../../..')
+  const migrationsDir = path.join(projectRoot, 'supabase/migrations')
+  const functionsDir = path.join(projectRoot, 'supabase/functions')
+
+  const sqlMessages = []
+  for (const filename of fs.readdirSync(migrationsDir).sort()) {
+    if (!filename.endsWith('.sql')) continue
+    const sql = fs.readFileSync(path.join(migrationsDir, filename), 'utf8')
+    const matches = sql.matchAll(/RAISE EXCEPTION\s+'([^']+)'/g)
+    for (const match of matches) {
+      sqlMessages.push({ filename, message: match[1] })
+    }
+  }
+  assert.ok(sqlMessages.length > 50, 'Expected SQL RAISE EXCEPTION rules across migrations')
+
+  await withEnv({ SUPABASE_URL: 'https://litpowfnuuxvriwcculs.supabase.co' }, async () => {
+    for (const { filename, message } of sqlMessages) {
+      assert.throws(
+        () => safeRpcError({ code: 'P0001', message }, 'sql_rule_check'),
+        (err) => err.status === 409 && err.message === message.slice(0, 240),
+        `${filename}: "${message}" should surface directly instead of falling back to generic rpc_diag`,
+      )
+    }
+
+    assert.throws(
+      () => safeRpcError({ code: '22P02', message: 'invalid input syntax for type uuid: "bad-id"' }, 'uuid_check'),
+      (err) => err.status === 400 && /format is invalid/i.test(err.message) && !/bad-id/.test(err.message),
+    )
+  })
+
+  for (const entry of fs.readdirSync(functionsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === '_shared') continue
+    const indexPath = path.join(functionsDir, entry.name, 'index.ts')
+    if (!fs.existsSync(indexPath)) continue
+    const source = fs.readFileSync(indexPath, 'utf8')
+    const calls = [...source.matchAll(/safeRpcError\(([^)]+)\)/g)]
+    for (const call of calls) {
+      assert.match(call[1], /,/, `${entry.name}/index.ts has safeRpcError(${call[1]}) without an explicit diagnostic stage`)
+    }
+  }
+})

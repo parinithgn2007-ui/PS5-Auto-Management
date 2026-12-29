@@ -91,8 +91,11 @@ export function extractRpcErrorDetails(error: unknown): { message: string; code:
   return { message: '', code: null }
 }
 
+const UNSAFE_PG_MESSAGE_PATTERN =
+  /violates .* constraint|input syntax for type|relation ".*"|column ".*"|function .* does not exist|permission denied for (table|schema|function|relation)/i
+
 const SAFE_RPC_MESSAGE_PATTERN =
-  /active .* role|not found|not eligible|not reviewable|must be|cannot|allowed only|invalid|expired|no active approved|photograph|required before|complete your driver|idempotency key was already used/i
+  /active .* role|active assigned driver|active traffic police|active driver|active vehicle|active verified driver|not found|not eligible|not reviewable|not in a reviewable|not open|not awaiting|not owned|no longer|must be|must match|can only be|cannot|allowed only|limited to|does not match|matching supabase auth user does not exist|already assigned|already used|only pending|only an active|valid night permit|approved permit|vehicle assignment|complete your driver|photograph|fare (policy|rule|receipt)|audit_logs|webhook event|cash collection|document (access|grant)|otp hash|unsupported|invalid|expired|unavailable|immutable|append-only|\b(is|are|otp hash) required\b|required before/i
 
 export function safeRpcError(error: unknown, stage?: string): never {
   const { message, code } = extractRpcErrorDetails(error)
@@ -105,7 +108,10 @@ export function safeRpcError(error: unknown, stage?: string): never {
   if (code === '23505' && /idempotency_key/i.test(message)) {
     throw new AuthError('Duplicate booking request key; retry with a new booking request', 409)
   }
-  if (SAFE_RPC_MESSAGE_PATTERN.test(message)) {
+  if (code === '22P02') {
+    throw new AuthError('A required identifier or parameter format is invalid', 400)
+  }
+  if (!UNSAFE_PG_MESSAGE_PATTERN.test(message) && SAFE_RPC_MESSAGE_PATTERN.test(message)) {
     throw new AuthError(message.slice(0, 240), 409)
   }
   console.error('PS-5 RPC rejected request', {

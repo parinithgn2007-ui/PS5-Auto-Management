@@ -10,8 +10,112 @@ interface Body { action?: unknown; bookingId?: unknown; offerId?: unknown; reaso
 serve(async (request) => {
   const context = await authenticateRequest(request)
   const body = await readJson<Body>(request)
-  const action = requiredString(body.action, 'action', 32)
-  const bookingId = body.bookingId === undefined ? null : requiredUuid(body.bookingId, 'bookingId')
+  const action = requiredString(body.action, 'action', 48)
+  const bookingId = body.bookingId === undefined || body.bookingId === null || body.bookingId === ''
+    ? null
+    : requiredUuid(body.bookingId, 'bookingId')
+
+  if (action === 'get_passenger_booking_assignment') {
+    requireRole(context, ['passenger'])
+    await enforceRateLimit(context, 'offer_response')
+
+    let bookingQuery = context.db.from('ride_bookings')
+      .select('id,status,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason')
+      .eq('passenger_user_id', context.user.id)
+
+    if (bookingId) {
+      bookingQuery = bookingQuery.eq('id', bookingId)
+    } else {
+      bookingQuery = bookingQuery
+        .in('status', ['awaiting_passenger_confirmation', 'offering', 'requested', 'confirmed', 'in_progress'])
+        .order('requested_at', { ascending: false })
+        .limit(1)
+    }
+
+    let { data: booking, error: bookingError } = await bookingQuery.maybeSingle()
+    if (!booking && !bookingId && !bookingError) {
+      const latest = await context.db.from('ride_bookings')
+        .select('id,status,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason')
+        .eq('passenger_user_id', context.user.id)
+        .order('requested_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+      booking = latest.data
+      bookingError = latest.error
+    }
+    if (bookingError) throw new AuthError('Booking assignment details could not be loaded', 503)
+    if (!booking) return jsonResponse(request, 200, { ok: true, booking: null, assignment: null })
+
+    const { data: offer, error: offerError } = await context.db.from('ride_offers')
+      .select('id,driver_id,vehicle_id,status,offered_at,passenger_confirmation_deadline_at,passenger_confirmed_at')
+      .eq('booking_id', booking.id)
+      .in('status', ['awaiting_passenger_confirmation', 'confirmed'])
+      .order('offered_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+    if (offerError) throw new AuthError('Driver offer details could not be loaded', 503)
+
+    let assignment: Record<string, unknown> | null = null
+    if (offer) {
+      const [{ data: driver }, { data: vehicle }, { data: photoDoc }] = await Promise.all([
+        context.db.from('drivers').select('user_id,status').eq('id', offer.driver_id).maybeSingle(),
+        context.db.from('vehicles').select('registration_number,vehicle_type,make_model').eq('id', offer.vehicle_id).maybeSingle(),
+        context.db.from('driver_documents')
+          .select('storage_bucket,storage_path,status')
+          .eq('driver_id', offer.driver_id)
+          .eq('document_type', 'photograph')
+          .eq('status', 'approved')
+          .order('reviewed_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ])
+
+      const { data: profile } = driver?.user_id
+        ? await context.db.from('profiles').select('display_name').eq('id', driver.user_id).maybeSingle()
+        : { data: null }
+
+      let photoUrl: string | null = null
+      if (photoDoc?.status === 'approved' && photoDoc.storage_bucket && photoDoc.storage_path) {
+        const { data: signed } = await context.db.storage
+          .from(photoDoc.storage_bucket)
+          .createSignedUrl(photoDoc.storage_path, 300)
+        photoUrl = signed?.signedUrl ?? null
+      }
+
+      assignment = {
+        offerId: offer.id,
+        offerStatus: offer.status,
+        confirmationDeadlineAt: offer.passenger_confirmation_deadline_at,
+        confirmedAt: offer.passenger_confirmed_at,
+        driver: {
+          displayName: profile?.display_name || 'Assigned PS-5 Driver',
+          verificationStatus: driver?.status === 'active' ? 'Verified' : String(driver?.status ?? 'pending'),
+          photoUrl,
+        },
+        vehicle: vehicle ? {
+          registrationNumber: vehicle.registration_number,
+          vehicleType: vehicle.vehicle_type,
+          makeModel: vehicle.make_model || null,
+        } : null,
+      }
+    }
+
+    return jsonResponse(request, 200, {
+      ok: true,
+      booking: {
+        id: booking.id,
+        status: booking.status,
+        pickupLabel: booking.pickup_label,
+        dropoffLabel: booking.dropoff_label,
+        routeDistanceKm: booking.route_distance_km,
+        requestedAt: booking.requested_at,
+        passengerConfirmedAt: booking.passenger_confirmed_at,
+        rideStartedAt: booking.ride_started_at,
+        cancellationReason: booking.cancellation_reason,
+      },
+      assignment,
+    })
+  }
 
   if (action === 'respond_offer') {
     requireRole(context, ['driver'])
@@ -23,7 +127,7 @@ serve(async (request) => {
     const { data, error } = await context.db.rpc('respond_to_ride_offer', {
       p_offer_id: offerId, p_driver_user_id: context.user.id, p_accept: body.accept,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'respond_to_ride_offer')
     const { data: offer } = await context.db.from('ride_offers').select('booking_id').eq('id', offerId).maybeSingle()
     if (offer?.booking_id && data !== 'accepted') await dispatchNext(context.db, offer.booking_id)
     if (data === 'accepted' && offer?.booking_id) {
@@ -40,33 +144,101 @@ serve(async (request) => {
   if (action === 'reject_offer') {
     requireRole(context, ['passenger'])
     await enforceRateLimit(context, 'offer_response')
-    if (!bookingId) throw new AuthError('bookingId is required', 400)
-    const offerId = requiredUuid(body.offerId, 'offerId')
+    const suppliedOfferId = body.offerId === undefined || body.offerId === null || body.offerId === ''
+      ? null
+      : requiredUuid(body.offerId, 'offerId')
+
+    let targetBookingId = bookingId
+    if (!targetBookingId) {
+      const { data: activeBooking } = await context.db.from('ride_bookings')
+        .select('id')
+        .eq('passenger_user_id', context.user.id)
+        .in('status', ['awaiting_passenger_confirmation', 'offering'])
+        .order('requested_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+      targetBookingId = activeBooking?.id ?? null
+    }
+    if (!targetBookingId) throw new AuthError('No active booking awaiting your confirmation was found', 409)
+
+    const { data: ownedBooking } = await context.db.from('ride_bookings')
+      .select('id')
+      .eq('id', targetBookingId)
+      .eq('passenger_user_id', context.user.id)
+      .maybeSingle()
+    if (!ownedBooking) throw new AuthError('Passenger booking not found', 409)
+
+    const { data: activeOffer } = await context.db.from('ride_offers')
+      .select('id')
+      .eq('booking_id', targetBookingId)
+      .eq('status', 'awaiting_passenger_confirmation')
+      .order('offered_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+    if (!activeOffer) throw new AuthError('Offer is not awaiting passenger decision', 409)
+    if (suppliedOfferId && suppliedOfferId !== activeOffer.id) {
+      throw new AuthError('Offer does not match the active driver assignment', 409)
+    }
+
     const { data, error } = await context.db.rpc('passenger_reject_ride_offer', {
-      p_booking_id: bookingId, p_offer_id: offerId, p_passenger_user_id: context.user.id,
+      p_booking_id: targetBookingId, p_offer_id: activeOffer.id, p_passenger_user_id: context.user.id,
     })
-    if (error) safeRpcError(error)
-    const dispatch = await dispatchNext(context.db, bookingId)
+    if (error) safeRpcError(error, 'reject_offer')
+    const dispatch = await dispatchNext(context.db, targetBookingId)
     return jsonResponse(request, 200, { ok: true, result: data, dispatchStatus: dispatch.status })
   }
 
   if (action === 'confirm_offer') {
     requireRole(context, ['passenger'])
     await enforceRateLimit(context, 'offer_response')
-    if (!bookingId) throw new AuthError('bookingId is required', 400)
-    const offerId = requiredUuid(body.offerId, 'offerId')
+    const suppliedOfferId = body.offerId === undefined || body.offerId === null || body.offerId === ''
+      ? null
+      : requiredUuid(body.offerId, 'offerId')
+
+    let targetBookingId = bookingId
+    if (!targetBookingId) {
+      const { data: activeBooking } = await context.db.from('ride_bookings')
+        .select('id')
+        .eq('passenger_user_id', context.user.id)
+        .in('status', ['awaiting_passenger_confirmation', 'offering'])
+        .order('requested_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+      targetBookingId = activeBooking?.id ?? null
+    }
+    if (!targetBookingId) throw new AuthError('No active booking awaiting your confirmation was found', 409)
+
+    const { data: ownedBooking } = await context.db.from('ride_bookings')
+      .select('id')
+      .eq('id', targetBookingId)
+      .eq('passenger_user_id', context.user.id)
+      .maybeSingle()
+    if (!ownedBooking) throw new AuthError('Passenger booking not found', 409)
+
+    const { data: activeOffer } = await context.db.from('ride_offers')
+      .select('id')
+      .eq('booking_id', targetBookingId)
+      .eq('status', 'awaiting_passenger_confirmation')
+      .order('offered_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+    if (!activeOffer) throw new AuthError('Offer is not awaiting confirmation', 409)
+    if (suppliedOfferId && suppliedOfferId !== activeOffer.id) {
+      throw new AuthError('Offer does not match the active driver assignment', 409)
+    }
+
     const { data, error } = await context.db.rpc('confirm_ride_offer', {
-      p_booking_id: bookingId, p_offer_id: offerId, p_passenger_user_id: context.user.id,
+      p_booking_id: targetBookingId, p_offer_id: activeOffer.id, p_passenger_user_id: context.user.id,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'confirm_offer')
     if (data?.driver_id) {
       const { data: driver } = await context.db.from('drivers').select('user_id').eq('id', data.driver_id).maybeSingle()
       if (driver?.user_id) await enqueueInAppNotification(context.db, {
-        userId: driver.user_id, dedupeKey: `ride-confirmed:${bookingId}`, type: 'ride_confirmation',
-        title: 'The passenger confirmed the ride', entityType: 'ride_booking', entityId: bookingId,
+        userId: driver.user_id, dedupeKey: `ride-confirmed:${targetBookingId}`, type: 'ride_confirmation',
+        title: 'The passenger confirmed the ride', entityType: 'ride_booking', entityId: targetBookingId,
       })
     }
-    return jsonResponse(request, 200, { ok: true, bookingId, status: 'confirmed' })
+    return jsonResponse(request, 200, { ok: true, bookingId: targetBookingId, status: 'confirmed' })
   }
 
   if (action === 'cancel') {
@@ -77,7 +249,7 @@ serve(async (request) => {
     const { data, error } = await context.db.rpc('cancel_ps5_booking', {
       p_booking_id: bookingId, p_actor_user_id: context.user.id, p_reason: reason,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'cancel_ps5_booking')
     if (data === 'offer_cancelled') await dispatchNext(context.db, bookingId)
     return jsonResponse(request, 200, { ok: true, result: data })
   }
@@ -96,7 +268,7 @@ serve(async (request) => {
     const otp = secureSixDigitOtp()
     const hash = await hashPickupOtp(bookingId, otp, secret)
     const { error } = await context.db.rpc('issue_pickup_otp', { p_booking_id: bookingId, p_otp_hash: hash })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'issue_pickup_otp')
     return jsonResponse(request, 201, { ok: true, pickupOtp: otp, expiresInSeconds: 300 })
   }
 
@@ -112,7 +284,7 @@ serve(async (request) => {
     const { data, error } = await context.db.rpc('verify_pickup_otp', {
       p_booking_id: bookingId, p_driver_user_id: context.user.id, p_candidate_hash: candidateHash,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'verify_pickup_otp')
     if (data === true) {
       const { data: booking } = await context.db.from('ride_bookings').select('passenger_user_id').eq('id', bookingId).maybeSingle()
       if (booking?.passenger_user_id) await enqueueInAppNotification(context.db, {

@@ -99,12 +99,12 @@ test('web dashboards keep four protected role routes and isolated local demo sta
   assert.match(router, /ProtectedRoute allowedRoles=\{\[role\]\}/)
   assert.match(router, /RoleWorkspacePage role=\{role as RoleKey\}/)
   assert.match(router, /path: '\/preview\/:role'/)
-  assert.match(workspace, /supabase\.functions\.invoke/)
+  assert.match(workspace, /invokeAuthenticatedEdgeFunction/)
   assert.doesNotMatch(workspace, /\.from\([^)]*\)\.(insert|update|upsert|delete)\(/i)
   assert.match(liveData, /\.select\(source\.columns\)/)
   assert.match(store, /localStorage/)
   assert.match(demo, /Simulation only/)
-  assert.doesNotMatch(demo, /import\s+\{\s*supabase\s*\}|functions\.invoke/)
+  assert.doesNotMatch(demo, /import\s+\{\s*supabase\s*\}|functions\.invoke|invokeAuthenticatedEdgeFunction/)
   assert.match(demo, /from '\.\/demo-workflow-store'/)
   assert.match(store, /DEMO_STORAGE_KEY = 'ps5-local-demo-workflow-v1'/)
 })
@@ -441,6 +441,7 @@ test('new Edge Functions, Leaflet map, QR scanner/display, GPS publisher, and Re
   const rideWorkflow = fs.readFileSync(path.join(functionsRoot, 'ride-workflow/index.ts'), 'utf8')
   const configToml = fs.readFileSync(path.join(projectRoot, 'supabase/config.toml'), 'utf8')
   const workspace = fs.readFileSync(path.join(projectRoot, 'web/src/pages/RoleWorkspacePage.tsx'), 'utf8')
+  const passengerBookingPanel = fs.readFileSync(path.join(projectRoot, 'web/src/components/workspaces/PassengerBookingPanel.tsx'), 'utf8')
 
   assert.match(adminOps, /requireRole\(context, \['admin'\]\)/)
   assert.match(policeOps, /requireRole\(context, \['police'\]\)/)
@@ -455,7 +456,7 @@ test('new Edge Functions, Leaflet map, QR scanner/display, GPS publisher, and Re
   assert.match(workspace, /QrTokenDisplay/)
   assert.match(workspace, /useDriverGpsPublisher/)
   assert.match(workspace, /useRoleRealtime/)
-  assert.match(workspace, /verify_passenger_qr/)
+  assert.match(workspace + passengerBookingPanel, /verify_passenger_qr/)
   assert.match(workspace, /get_assigned_driver_location/)
   assert.match(workspace, /AdminUsersPanel/)
   assert.match(workspace, /PoliceEnforcementPanel/)
@@ -618,4 +619,124 @@ test('M14 admin Auth-profile provisioning RPC prevents duplicate profiles, prese
   assert.match(adminOps, /case 'provision_user_profile':[\s\S]*?admin_provision_user_profile/)
   assert.match(adminPanels, /action: 'provision_user_profile'/)
   assert.doesNotMatch(adminPanels, /\.from\([^)]*(profiles|user_roles)[^)]*\)\.(insert|update|upsert|delete)\(/i)
+})
+
+test('authenticated Edge Function calls refresh stale/401 tokens, deduplicate concurrent refreshes, and sign out expired sessions', async () => {
+  const webRoot = path.join(projectRoot, 'web/src')
+  const edgeUtilsPath = path.join(webRoot, 'components/common/edge-function-utils.ts')
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(fs.readFileSync(edgeUtilsPath, 'utf8'), { mode: 'strip' })).toString('base64')}`)
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  assert.equal(mod.isSessionTokenExpiringSoon(null, nowSec * 1000), true)
+  assert.equal(mod.isSessionTokenExpiringSoon({ access_token: 'tok', expires_at: nowSec + 10 }, nowSec * 1000), true)
+  assert.equal(mod.isSessionTokenExpiringSoon({ access_token: 'tok', expires_at: nowSec + 120 }, nowSec * 1000), false)
+
+  // JWT payload exp fallback when expires_at is absent
+  const expSoonJwt = `hdr.${Buffer.from(JSON.stringify({ exp: nowSec + 5 })).toString('base64url')}.sig`
+  assert.equal(mod.isSessionTokenExpiringSoon({ access_token: expSoonJwt }, nowSec * 1000), true)
+
+  // Case 1: Concurrent 401 triggers exactly ONE refreshSession and retries with the refreshed Bearer token
+  let refreshCalls = 0
+  let expiredReasons = []
+  mod.setSessionExpiredHandler((reason) => { expiredReasons.push(reason) })
+
+  let currentToken = 'stale-token-1'
+  const invokedAuthHeaders = []
+  const retryClient = {
+    auth: {
+      getSession: async () => ({ data: { session: { access_token: currentToken, expires_at: nowSec + 120 } }, error: null }),
+      refreshSession: async () => {
+        refreshCalls += 1
+        await new Promise((r) => setTimeout(r, 10))
+        currentToken = 'fresh-token-2'
+        return { data: { session: { access_token: currentToken, expires_at: nowSec + 3600 } }, error: null }
+      },
+    },
+    functions: {
+      invoke: async (_fn, opts) => {
+        invokedAuthHeaders.push(opts.headers?.Authorization)
+        if (opts.headers?.Authorization === 'Bearer stale-token-1') {
+          return {
+            data: null,
+            error: {
+              context: new Response(JSON.stringify({ error: 'The Supabase session is invalid or expired' }), { status: 401 }),
+            },
+          }
+        }
+        return { data: { ok: true }, error: null }
+      },
+    },
+  }
+
+  const [r1, r2] = await Promise.all([
+    mod.invokeAuthenticatedEdgeFunction(retryClient, 'driver-vehicle-admin', { action: 'driver_presence', online: true }),
+    mod.invokeAuthenticatedEdgeFunction(retryClient, 'driver-vehicle-admin', { action: 'driver_presence', online: true }),
+  ])
+  assert.equal(r1.error, null)
+  assert.equal(r2.error, null)
+  assert.equal(refreshCalls, 1)
+  assert.ok(invokedAuthHeaders.includes('Bearer fresh-token-2'))
+  assert.equal(expiredReasons.length, 0)
+
+  // Case 2: Expired refresh token fails closed -> triggers sessionExpiredHandler for login redirect
+  const deadClient = {
+    auth: {
+      getSession: async () => ({ data: { session: { access_token: 'dead-token', expires_at: nowSec + 120 } }, error: null }),
+      refreshSession: async () => ({ data: { session: null }, error: { message: 'refresh_token_not_found' } }),
+    },
+    functions: {
+      invoke: async () => ({
+        data: null,
+        error: {
+          context: new Response(JSON.stringify({ error: 'The Supabase session is invalid or expired' }), { status: 401 }),
+        },
+      }),
+    },
+  }
+  const deadResult = await mod.invokeAuthenticatedEdgeFunction(deadClient, 'driver-vehicle-admin', { action: 'driver_presence', online: true })
+  assert.equal(deadResult.sessionExpired, true)
+  assert.equal(expiredReasons.length, 1)
+  assert.match(expiredReasons[0], /session has expired/i)
+  mod.setSessionExpiredHandler(null)
+
+  // Verify client wiring & preserved strict server JWT verification
+  const supabaseLib = fs.readFileSync(path.join(webRoot, 'lib/supabase.ts'), 'utf8')
+  const authCtx = fs.readFileSync(path.join(webRoot, 'auth/AuthContext.tsx'), 'utf8')
+  const gpsHook = fs.readFileSync(path.join(webRoot, 'hooks/useDriverGpsPublisher.ts'), 'utf8')
+  const workspace = fs.readFileSync(path.join(webRoot, 'pages/RoleWorkspacePage.tsx'), 'utf8')
+  const backendAuth = fs.readFileSync(path.join(functionsRoot, '_shared/supabase.ts'), 'utf8')
+
+  assert.match(supabaseLib, /autoRefreshToken:\s*true/)
+  assert.match(supabaseLib, /persistSession:\s*true/)
+  assert.match(authCtx, /setSessionExpiredHandler/)
+  assert.match(authCtx, /addEventListener\('storage'/)
+  assert.match(gpsHook, /invokeAuthenticatedEdgeFunction/)
+  assert.match(workspace, /invokeAuthenticatedEdgeFunction/)
+  assert.match(backendAuth, /db\.auth\.getUser\(match\[1\]\)/)
+})
+
+test('passenger automatic driver assignment & confirmation avoids manual UUIDs/QR and protects private driver data', async () => {
+  const webRoot = path.join(projectRoot, 'web/src')
+  const rideWorkflow = fs.readFileSync(path.join(functionsRoot, 'ride-workflow/index.ts'), 'utf8')
+  const passengerPanel = fs.readFileSync(path.join(webRoot, 'components/workspaces/PassengerBookingPanel.tsx'), 'utf8')
+  const workspace = fs.readFileSync(path.join(webRoot, 'pages/RoleWorkspacePage.tsx'), 'utf8')
+
+  // Backend endpoint verifies passenger ownership, derives authoritative active offer, checks approved photo only, hides phone/email
+  assert.match(rideWorkflow, /action === 'get_passenger_booking_assignment'/)
+  assert.match(rideWorkflow, /\.eq\('passenger_user_id', context\.user\.id\)/)
+  assert.match(rideWorkflow, /\.eq\('document_type', 'photograph'\)[\s\S]*?\.eq\('status', 'approved'\)/)
+  assert.match(rideWorkflow, /createSignedUrl\(photoDoc\.storage_path, 300\)/)
+  assert.match(rideWorkflow, /from\('profiles'\)\.select\('display_name'\)/)
+  assert.doesNotMatch(rideWorkflow, /profiles'\)\.select\([^)]*(phone|email)/i)
+  assert.match(rideWorkflow, /Offer does not match the active driver assignment/)
+
+  // Frontend My Bookings panel shows driver card, Confirm Driver, Reject Driver, optional QR, and zero manual UUID/QR token inputs
+  assert.match(workspace, /PassengerBookingPanel/)
+  assert.match(passengerPanel, /get_passenger_booking_assignment/)
+  assert.match(passengerPanel, /Confirm Driver/)
+  assert.match(passengerPanel, /Reject Driver/)
+  assert.match(passengerPanel, /action: 'confirm_offer'/)
+  assert.match(passengerPanel, /action: 'reject_offer'/)
+  assert.match(passengerPanel, /<details className='ps5-optional-qr'>/)
+  assert.doesNotMatch(passengerPanel, /Booking UUID|Accepted offer UUID|Driver UUID|qrToken/i)
 })

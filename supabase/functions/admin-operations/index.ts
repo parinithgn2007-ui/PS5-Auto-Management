@@ -66,7 +66,7 @@ serve(async (request) => {
         p_limit: typeof body.limit === 'number' && Number.isSafeInteger(body.limit) ? body.limit : 25,
         p_offset: typeof body.offset === 'number' && Number.isSafeInteger(body.offset) ? body.offset : 0,
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_list_users')
       return jsonResponse(request, 200, { ok: true, users: result.data ?? [] })
 
     case 'provision_user_profile':
@@ -114,7 +114,7 @@ serve(async (request) => {
         p_target_user_id: requiredUuid(body.targetUserId, 'targetUserId'),
         p_status: requiredString(body.accountStatus, 'accountStatus', 20),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_set_account_status')
       return jsonResponse(request, 200, { ok: true, profile: result.data })
 
     case 'propose_fare_rule': {
@@ -134,7 +134,7 @@ serve(async (request) => {
         p_max_route_distance_km: body.maxRouteDistanceKm,
         p_effective_from: effectiveFrom.toISOString(),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_propose_fare_rule')
       return jsonResponse(request, 201, { ok: true, fareRule: result.data })
     }
 
@@ -145,7 +145,7 @@ serve(async (request) => {
         p_fare_rule_id: requiredUuid(body.fareRuleId, 'fareRuleId'),
         p_authority_approval_reference: requiredString(body.authorityApprovalReference, 'authorityApprovalReference', 120),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_activate_fare_rule')
       return jsonResponse(request, 200, { ok: true, fareRule: result.data })
 
     case 'upsert_auto_stand': {
@@ -165,7 +165,7 @@ serve(async (request) => {
         p_longitude: longitude,
         p_status: optionalText(body.status, 16) ?? 'active',
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_upsert_auto_stand')
       return jsonResponse(request, 200, { ok: true, stand: result.data })
     }
 
@@ -178,7 +178,7 @@ serve(async (request) => {
         p_assigned_to: optionalUuid(body.assignedTo, 'assignedTo'),
         p_note: optionalText(body.note, 2000),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_update_grievance')
       return jsonResponse(request, 200, { ok: true, grievance: result.data })
 
     case 'update_emergency':
@@ -189,13 +189,13 @@ serve(async (request) => {
         p_status: requiredString(body.status, 'status', 32),
         p_assigned_responder_id: optionalUuid(body.assignedResponderId, 'assignedResponderId'),
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_update_emergency')
       return jsonResponse(request, 200, { ok: true, emergency: result.data })
 
     case 'operational_summary':
       await enforceRateLimit(context, 'admin_verification')
       result = await context.db.rpc('admin_operational_summary', { p_admin_user_id: adminId })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_operational_summary')
       return jsonResponse(request, 200, { ok: true, summary: result.data })
 
     case 'list_rides_and_payments':
@@ -204,7 +204,7 @@ serve(async (request) => {
         p_admin_user_id: adminId,
         p_limit: typeof body.limit === 'number' && Number.isSafeInteger(body.limit) ? body.limit : 25,
       })
-      if (result.error) safeRpcError(result.error)
+      if (result.error) safeRpcError(result.error, 'admin_list_rides_and_payments')
       return jsonResponse(request, 200, { ok: true, oversight: result.data })
 
     default:

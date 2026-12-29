@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { supabase } from '../lib/supabase'
-import { extractEdgeFunctionError } from '../components/common/edge-function-utils'
+import { invokeAuthenticatedEdgeFunction } from '../components/common/edge-function-utils'
 
 export interface DriverGpsState {
   status: 'idle' | 'sharing' | 'denied' | 'unavailable' | 'error'
@@ -13,10 +13,12 @@ export function useDriverGpsPublisher({
   enabled,
   activeRide,
   onPublished,
+  onRejected,
 }: {
   enabled: boolean
   activeRide: boolean
   onPublished?: () => void
+  onRejected?: (reason: string) => void
 }): DriverGpsState {
   const [state, setState] = useState<DriverGpsState>({
     status: 'idle',
@@ -27,9 +29,13 @@ export function useDriverGpsPublisher({
   const lastSentMsRef = useRef(0)
   const latestCoordsRef = useRef<{ latitude: number; longitude: number } | null>(null)
   const onPublishedRef = useRef(onPublished)
+  const onRejectedRef = useRef(onRejected)
   useEffect(() => {
     onPublishedRef.current = onPublished
   }, [onPublished])
+  useEffect(() => {
+    onRejectedRef.current = onRejected
+  }, [onRejected])
 
   useEffect(() => {
     if (!enabled) return
@@ -44,12 +50,22 @@ export function useDriverGpsPublisher({
       if (!force && now - lastSentMsRef.current < intervalMs - 1000) return
       lastSentMsRef.current = now
       try {
-        const { error } = await client.functions.invoke('driver-vehicle-admin', {
-          body: { action: 'driver_presence', online: true, latitude, longitude },
+        const result = await invokeAuthenticatedEdgeFunction(client, 'driver-vehicle-admin', {
+          action: 'driver_presence',
+          online: true,
+          latitude,
+          longitude,
         })
         if (!active) return
-        if (error) {
-          const detail = await extractEdgeFunctionError(error)
+        if (result.error) {
+          const detail = result.errorMessage || 'GPS presence update failed.'
+          const terminalRejection = result.sessionExpired || result.httpStatus === 403 || result.httpStatus === 409
+          if (terminalRejection) {
+            active = false
+            navigator.geolocation.clearWatch(watchId)
+            window.clearInterval(timer)
+            onRejectedRef.current?.(detail)
+          }
           setState((current) => ({ ...current, status: 'error', coords: { latitude, longitude }, errorMessage: detail }))
           return
         }

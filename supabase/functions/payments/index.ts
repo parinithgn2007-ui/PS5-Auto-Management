@@ -31,7 +31,7 @@ serve(async (request) => {
       p_driver_user_id: context.user.id,
       p_amount: payment.amount,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'record_cash_collection')
     const { data: booking } = await context.db.from('ride_bookings')
       .select('passenger_user_id').eq('id', payment.ride_booking_id).maybeSingle()
     if (booking?.passenger_user_id) {

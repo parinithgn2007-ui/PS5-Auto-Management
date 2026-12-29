@@ -1,5 +1,5 @@
 import { authenticateRequest, requireRole } from '../_shared/supabase.ts'
-import { AuthError, jsonResponse, readJson, requiredString, requiredUuid, serve } from '../_shared/http.ts'
+import { AuthError, jsonResponse, readJson, requiredString, requiredUuid, safeRpcError, serve } from '../_shared/http.ts'
 import { enforceRateLimit } from '../_shared/rate-limit.ts'
 
 interface Body { action?: unknown; inspectionId?: unknown; documentId?: unknown; documentType?: unknown; grantId?: unknown }
@@ -30,7 +30,8 @@ serve(async (request) => {
       p_document_id: documentId,
       p_duration_seconds: duration,
     })
-    if (error || !grant) throw new AuthError('Document access grant could not be created for this inspection subject', 409)
+    if (error) safeRpcError(error, 'grant_inspection_document_access')
+    if (!grant) throw new AuthError('Document access grant could not be created for this inspection subject', 409)
     const data = Array.isArray(grant) ? grant[0] : grant
     return jsonResponse(request, 201, {
       ok: true,
@@ -47,7 +48,8 @@ serve(async (request) => {
       p_police_user_id: context.user.id,
       p_grant_id: grantId,
     })
-    if (error || !grant) throw new AuthError('Active document grant was not found for this officer', 404)
+    if (error) safeRpcError(error, 'revoke_inspection_document_access')
+    if (!grant) throw new AuthError('Active document grant was not found for this officer', 404)
     const data = Array.isArray(grant) ? grant[0] : grant
     return jsonResponse(request, 200, { ok: true, grantId: data.id, revokedAt: data.revoked_at })
   }

@@ -117,7 +117,7 @@ serve(async (request) => {
   if (provisionError) {
     // Roll back orphaned Auth user if profile/role provisioning fails.
     await db.auth.admin.deleteUser(createdUserId).catch(() => undefined)
-    safeRpcError(provisionError)
+    safeRpcError(provisionError, 'provision_public_account')
   }
 
   return jsonResponse(request, 201, {

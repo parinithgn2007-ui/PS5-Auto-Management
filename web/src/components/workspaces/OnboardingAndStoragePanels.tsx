@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAuth } from '../../auth/useAuth'
 import { supabase } from '../../lib/supabase'
-import { extractEdgeFunctionError, summarizeActionResponse } from '../common/edge-function-utils'
+import { invokeAuthenticatedEdgeFunction, summarizeActionResponse } from '../common/edge-function-utils'
 import {
   buildPrivateStoragePath,
   downloadPrivateObjectUrl,
@@ -91,12 +91,12 @@ export function DriverProfileVehiclePanel({ onCompleted }: { onCompleted: () => 
     if (!supabase) { setMsg('Supabase configuration is unavailable.'); return }
     setBusy(true); setMsg('')
     try {
-      const { data, error } = await supabase.functions.invoke('driver-vehicle-admin', { body })
-      if (error) { setMsg('Request did not complete: ' + await extractEdgeFunctionError(error)); return }
-      setMsg('Operation completed: ' + summarizeActionResponse(data))
+      const result = await invokeAuthenticatedEdgeFunction(supabase, 'driver-vehicle-admin', body)
+      if (result.error) { setMsg('Request did not complete: ' + (result.errorMessage || 'Operation failed.')); return }
+      setMsg('Operation completed: ' + summarizeActionResponse(result.data))
       onCompleted()
     } catch (error) {
-      setMsg('Request did not complete: ' + await extractEdgeFunctionError(error))
+      setMsg('Request did not complete: ' + (error instanceof Error ? error.message : 'Operation failed.'))
     } finally { setBusy(false) }
   }
 
@@ -193,16 +193,14 @@ export function DriverProfilePhotoSection({
     try {
       const storagePath = buildPrivateStoragePath(user.id, 'photograph', stagedFile.name)
       setProgress(45)
-      const { error } = await supabase.functions.invoke('driver-vehicle-admin', {
-        body: {
-          action: 'driver_record_document',
-          targetKind: 'driver',
-          storagePath,
-          documentType: 'photograph',
-        },
+      const metaResult = await invokeAuthenticatedEdgeFunction(supabase, 'driver-vehicle-admin', {
+        action: 'driver_record_document',
+        targetKind: 'driver',
+        storagePath,
+        documentType: 'photograph',
       })
-      if (error) {
-        setErrorMsg('Photograph metadata could not be saved: ' + await extractEdgeFunctionError(error))
+      if (metaResult.error) {
+        setErrorMsg('Photograph metadata could not be saved: ' + (metaResult.errorMessage || 'Request failed.'))
         setProgress(0)
         return
       }
@@ -235,22 +233,22 @@ export function DriverProfilePhotoSection({
     setErrorMsg('')
     setStatusMsg('')
     try {
-      const { data, error } = await supabase.functions.invoke('driver-vehicle-admin', {
-        body: { action: 'driver_remove_pending_photograph' },
+      const result = await invokeAuthenticatedEdgeFunction(supabase, 'driver-vehicle-admin', {
+        action: 'driver_remove_pending_photograph',
       })
-      if (error) {
-        setErrorMsg('Could not remove photograph: ' + await extractEdgeFunctionError(error))
+      if (result.error) {
+        setErrorMsg('Could not remove photograph: ' + (result.errorMessage || 'Request failed.'))
         return
       }
-      const removedPath = typeof (data as { result?: unknown } | null)?.result === 'string'
-        ? (data as { result: string }).result
+      const removedPath = typeof (result.data as { result?: unknown } | null)?.result === 'string'
+        ? (result.data as { result: string }).result
         : existingPath
       await removePrivateStorageObject('driver-documents', removedPath).catch(() => undefined)
       setProgress(0)
       setStatusMsg('Pending driver photograph removed. Upload a new photograph before submitting for verification.')
       onCompleted()
     } catch (error) {
-      setErrorMsg('Could not remove photograph: ' + await extractEdgeFunctionError(error))
+      setErrorMsg('Could not remove photograph: ' + (error instanceof Error ? error.message : 'Request failed.'))
     } finally {
       setBusy(false)
     }
@@ -381,18 +379,16 @@ export function DriverDocumentsUploadPanel({
     try {
       const storagePath = buildPrivateStoragePath(user.id, targetKind === 'vehicle' ? vehicleId.trim() : 'driver', file.name)
       // M2 Storage RLS requires the pending metadata row to exist before the Storage object upload.
-      const { error } = await supabase.functions.invoke('driver-vehicle-admin', {
-        body: {
-          action: 'driver_record_document',
-          targetKind,
-          ...(targetKind === 'vehicle' ? { vehicleId: vehicleId.trim() } : {}),
-          storagePath,
-          documentType,
-          ...(last4.trim() ? { last4: last4.trim() } : {}),
-          ...(expiresOn.trim() ? { expiresOn: expiresOn.trim() } : {}),
-        },
+      const metaResult = await invokeAuthenticatedEdgeFunction(supabase, 'driver-vehicle-admin', {
+        action: 'driver_record_document',
+        targetKind,
+        ...(targetKind === 'vehicle' ? { vehicleId: vehicleId.trim() } : {}),
+        storagePath,
+        documentType,
+        ...(last4.trim() ? { last4: last4.trim() } : {}),
+        ...(expiresOn.trim() ? { expiresOn: expiresOn.trim() } : {}),
       })
-      if (error) { setMsg('Metadata step failed: ' + await extractEdgeFunctionError(error)); return }
+      if (metaResult.error) { setMsg('Metadata step failed: ' + (metaResult.errorMessage || 'Request failed.')); return }
       await uploadPrivateStorageObject(targetKind === 'vehicle' ? 'vehicle-documents' : 'driver-documents', storagePath, file)
       setMsg('Operation completed: Private document uploaded and queued for police review.')
       setFile(null)
@@ -410,14 +406,14 @@ export function DriverDocumentsUploadPanel({
     if (!supabase) { setMsg('Supabase configuration is unavailable.'); return }
     setBusy(true); setMsg('')
     try {
-      const { data, error } = await supabase.functions.invoke('driver-vehicle-admin', {
-        body: { action: 'driver_submit_verification' },
+      const result = await invokeAuthenticatedEdgeFunction(supabase, 'driver-vehicle-admin', {
+        action: 'driver_submit_verification',
       })
-      if (error) { setMsg('Submission blocked: ' + await extractEdgeFunctionError(error)); return }
-      setMsg('Operation completed: ' + summarizeActionResponse(data))
+      if (result.error) { setMsg('Submission blocked: ' + (result.errorMessage || 'Request failed.')); return }
+      setMsg('Operation completed: ' + summarizeActionResponse(result.data))
       onCompleted()
     } catch (error) {
-      setMsg('Submission failed: ' + await extractEdgeFunctionError(error))
+      setMsg('Submission failed: ' + (error instanceof Error ? error.message : 'Request failed.'))
     } finally { setBusy(false) }
   }
 
@@ -477,16 +473,14 @@ export function ComplaintEvidenceUploadPanel({ selectedGrievanceId, onCompleted 
     setBusy(true); setMsg('')
     try {
       const storagePath = buildPrivateStoragePath(user.id, effectiveGrievanceId.trim(), file.name)
-      const { error } = await supabase.functions.invoke('citizen-services', {
-        body: {
-          action: 'record_grievance_evidence',
-          grievanceId: effectiveGrievanceId.trim(),
-          storagePath,
-          mediaType: file.type,
-          byteSize: file.size,
-        },
+      const metaResult = await invokeAuthenticatedEdgeFunction(supabase, 'citizen-services', {
+        action: 'record_grievance_evidence',
+        grievanceId: effectiveGrievanceId.trim(),
+        storagePath,
+        mediaType: file.type,
+        byteSize: file.size,
       })
-      if (error) { setMsg('Evidence metadata failed: ' + await extractEdgeFunctionError(error)); return }
+      if (metaResult.error) { setMsg('Evidence metadata failed: ' + (metaResult.errorMessage || 'Request failed.')); return }
       await uploadPrivateStorageObject('complaint-evidence', storagePath, file)
       setMsg('Operation completed: Private complaint evidence uploaded.')
       setFile(null)
@@ -525,20 +519,18 @@ export function PassengerFeedbackPanel({ selectedBookingId, onCompleted }: { sel
     if (!effectiveBookingId.trim()) { setMsg('Select or enter a completed booking UUID.'); return }
     setBusy(true); setMsg('')
     try {
-      const { data, error } = await supabase.functions.invoke('citizen-services', {
-        body: {
-          action: 'submit_ride_feedback',
-          bookingId: effectiveBookingId.trim(),
-          rating: Number(rating),
-          ...(comment.trim() ? { comment: comment.trim() } : {}),
-        },
+      const result = await invokeAuthenticatedEdgeFunction(supabase, 'citizen-services', {
+        action: 'submit_ride_feedback',
+        bookingId: effectiveBookingId.trim(),
+        rating: Number(rating),
+        ...(comment.trim() ? { comment: comment.trim() } : {}),
       })
-      if (error) { setMsg('Request did not complete: ' + await extractEdgeFunctionError(error)); return }
-      setMsg('Operation completed: ' + summarizeActionResponse(data))
+      if (result.error) { setMsg('Request did not complete: ' + (result.errorMessage || 'Request failed.')); return }
+      setMsg('Operation completed: ' + summarizeActionResponse(result.data))
       setComment('')
       onCompleted()
     } catch (error) {
-      setMsg('Request did not complete: ' + await extractEdgeFunctionError(error))
+      setMsg('Request did not complete: ' + (error instanceof Error ? error.message : 'Request failed.'))
     } finally { setBusy(false) }
   }
 
@@ -578,15 +570,17 @@ export function PassengerProfilePanel({ onCompleted }: { onCompleted: () => void
     if (!displayName.trim()) { setMsg('Display name is required.'); return }
     setBusy(true); setMsg('')
     try {
-      const { data, error } = await supabase.functions.invoke('citizen-services', {
-        body: { action: 'update_profile', displayName: displayName.trim(), ...(phone.trim() ? { phone: phone.trim() } : {}) },
+      const result = await invokeAuthenticatedEdgeFunction(supabase, 'citizen-services', {
+        action: 'update_profile',
+        displayName: displayName.trim(),
+        ...(phone.trim() ? { phone: phone.trim() } : {}),
       })
-      if (error) { setMsg('Request did not complete: ' + await extractEdgeFunctionError(error)); return }
-      setMsg('Operation completed: ' + summarizeActionResponse(data))
+      if (result.error) { setMsg('Request did not complete: ' + (result.errorMessage || 'Request failed.')); return }
+      setMsg('Operation completed: ' + summarizeActionResponse(result.data))
       await refreshIdentity()
       onCompleted()
     } catch (error) {
-      setMsg('Request did not complete: ' + await extractEdgeFunctionError(error))
+      setMsg('Request did not complete: ' + (error instanceof Error ? error.message : 'Request failed.'))
     } finally { setBusy(false) }
   }
 

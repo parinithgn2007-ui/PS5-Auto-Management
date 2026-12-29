@@ -37,7 +37,7 @@ serve(async (request) => {
       p_valid_until: validUntil.toISOString(),
       p_purpose: requiredString(body.purpose, 'purpose', 1000),
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'submit_driver_night_permit_request')
     return jsonResponse(request, 201, { ok: true, permit: data })
   }
 
@@ -52,7 +52,7 @@ serve(async (request) => {
       p_action: decision,
       p_remarks: typeof body.remarks === 'string' ? body.remarks.slice(0, 1000) : null,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'decide_night_permit')
     return jsonResponse(request, 200, { ok: true, permit: data })
   }
 
@@ -82,7 +82,7 @@ serve(async (request) => {
       p_expires_at: expiry.toISOString(),
       p_created_by: context.user.id,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'regenerate_driver_qr')
     const row = Array.isArray(data) ? data[0] : data
     return jsonResponse(request, 201, { ok: true, credentialId: row?.id, token })
   }
@@ -98,7 +98,7 @@ serve(async (request) => {
       p_token_hash: tokenHash,
       p_officer_user_id: context.user.id,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'verify_driver_qr_details')
     const details = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
     return jsonResponse(request, 200, { ok: true, result: details.result ?? 'invalid', details })
   }
@@ -116,7 +116,7 @@ serve(async (request) => {
       p_passenger_user_id: context.user.id,
       p_booking_id: bookingId,
     })
-    if (error) safeRpcError(error)
+    if (error) safeRpcError(error, 'verify_passenger_driver_qr')
     const details = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
     return jsonResponse(request, 200, { ok: true, result: details.result ?? 'invalid', details })
   }
