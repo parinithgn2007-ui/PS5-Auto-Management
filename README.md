@@ -16,7 +16,7 @@ Authentication uses Supabase Auth. Authorization is based on protected database 
 ## Technology
 
 - Web: React, TypeScript, Vite, Tailwind CSS 4, React Router, Supabase JavaScript client, Recharts, Leaflet / OpenStreetMap
-- Mobile: Flutter is planned; the `mobile/` directory currently contains documentation only and has no Flutter scaffold or app code
+- Mobile: Flutter starter scaffold now exists with Supabase email/password sign-in and active-role lookup; operational workflows remain unimplemented
 - Backend: Supabase PostgreSQL, Supabase Auth, private Supabase Storage, Edge Functions
 - Tests: Node.js built-in test runner for crypto utilities and static source checks
 
