@@ -123,9 +123,11 @@ export function LiveMapPanel({
     }
 
     if (driverLocation && Number.isFinite(driverLocation.lat) && Number.isFinite(driverLocation.lon)) {
-      const observedLabel = driverLocation.observedAt
-        ? `Driver GPS (${new Date(driverLocation.observedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })})`
-        : 'Driver GPS'
+      const observedLabel = driverLocation.label
+        ? driverLocation.label
+        : driverLocation.observedAt
+          ? `Driver GPS (${new Date(driverLocation.observedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })})`
+          : 'Driver GPS'
       L.marker([driverLocation.lat, driverLocation.lon], { icon: circleMarkerIcon('#1d67b1', 'A') })
         .bindTooltip(observedLabel)
         .addTo(group)

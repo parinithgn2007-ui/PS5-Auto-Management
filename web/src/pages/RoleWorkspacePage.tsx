@@ -1,24 +1,33 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../auth/useAuth'
-import { useDriverGpsPublisher } from '../hooks/useDriverGpsPublisher'
+import { DEMO_DRIVER_GPS_PRESET, GPS_SESSION_DURATION_SECONDS, isDemoOnlineEnvironmentAllowed, useDriverGpsPublisher } from '../hooks/useDriverGpsPublisher'
 import { useRoleRealtime } from '../hooks/useRoleRealtime'
 import { DemoWorkflow } from '../components/common/DemoWorkflow'
 import { createClientUuid, extractEdgeFunctionError, invokeAuthenticatedEdgeFunction, summarizeActionResponse } from '../components/common/edge-function-utils'
 import { FareDesignReference } from '../components/common/FareDesignReference'
 import { LiveMetrics, LiveRecords } from '../components/common/LiveData'
 import { LiveMapPanel, type MapStand } from '../components/common/LiveMapPanel'
-import { QrCameraScanner, QrTokenDisplay } from '../components/common/QrTools'
+import { QrCameraScanner, QrTokenDisplay, QrVerificationPopup, type QrVerificationPayload } from '../components/common/QrTools'
 import { getLiveSources } from '../components/common/role-data'
-import { AdminCasesPanel, AdminFarePolicyPanel, AdminReportsPanel, AdminRidesOversightPanel, AdminStandsPanel, AdminUsersPanel } from '../components/workspaces/AdminOpsPanels'
+import { AdminCasesPanel, AdminFarePolicyPanel, AdminReportsPanel, AdminRidesOversightPanel, AdminStandsPanel, AdminUsersPanel, AdminVerificationEmailPanel, type VerificationEmailDelivery } from '../components/workspaces/AdminOpsPanels'
 import { ComplaintEvidenceUploadPanel, DriverDocumentsUploadPanel, DriverProfilePhotoSection, DriverProfileVehiclePanel, PassengerFeedbackPanel, PassengerProfilePanel, PrivateDocumentViewerButton, PrivatePhotoPreview } from '../components/workspaces/OnboardingAndStoragePanels'
-import { PassengerBookingPanel } from '../components/workspaces/PassengerBookingPanel'
+import { PassengerBookingPanel, type PassengerBookingSummary } from '../components/workspaces/PassengerBookingPanel'
 import { PoliceComplaintsPanel, PoliceEnforcementPanel } from '../components/workspaces/PoliceOpsPanels'
 import { supabase } from '../lib/supabase'
 import { roleConfig, type RoleKey } from '../types/navigation'
 import '../styles/role-dashboard.css'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+
+function getTonightIstWindowInputs() {
+  const nowIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+  const base = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate(), 22, 0, 0))
+  if (nowIst.getUTCHours() < 6) base.setUTCDate(base.getUTCDate() - 1)
+  const end = new Date(base.getTime() + 8 * 60 * 60 * 1000)
+  const fmt = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}T${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+  return { validFrom: fmt(base), validUntil: fmt(end) }
+}
 
 const descriptions: Record<RoleKey, string> = {
   admin: 'District administration, service oversight, and operational configuration.',
@@ -98,9 +107,14 @@ function WorkflowActions({
   setPickTarget,
   driverGpsEnabled,
   setDriverGpsEnabled,
+  demoGpsEnabled,
+  setDemoGpsEnabled,
+  gpsSessionExpired,
+  onClearGpsExpired,
   driverGpsStatus,
   selectedDoc,
   driverVerified,
+  onEmailDeliveryResult,
 }: {
   role: RoleKey
   section: string
@@ -112,14 +126,24 @@ function WorkflowActions({
   setPickTarget: (target: 'pickup' | 'dropoff' | null) => void
   driverGpsEnabled: boolean
   setDriverGpsEnabled: (enabled: boolean) => void
-  driverGpsStatus: { status: string; lastSentAt: string | null; coords: { latitude: number; longitude: number } | null; errorMessage: string | null }
+  demoGpsEnabled: boolean
+  setDemoGpsEnabled: (enabled: boolean) => void
+  gpsSessionExpired: boolean
+  onClearGpsExpired: () => void
+  driverGpsStatus: { status: string; lastSentAt: string | null; coords: { latitude: number; longitude: number } | null; errorMessage: string | null; isDemo: boolean; locationLabel?: string | null; remainingSeconds: number }
   selectedDoc: { bucket: string; path: string; documentType?: string; status?: string } | null
   driverVerified: boolean | null
+  onEmailDeliveryResult?: (delivery: VerificationEmailDelivery | null) => void
 }) {
   const [message, setMessage] = useState('')
   const [issuedQrToken, setIssuedQrToken] = useState<string | null>(null)
+  const [qrVerificationPopup, setQrVerificationPopup] = useState<QrVerificationPayload | null>(null)
   const [busy, setBusy] = useState(false)
   const [bookingRequestKey, setBookingRequestKey] = useState(createClientUuid)
+  const gpsReqSeqRef = useRef(0)
+  useEffect(() => () => {
+    gpsReqSeqRef.current += 1
+  }, [])
   const [runGate] = useState(() => {
     let active = false
     return {
@@ -134,6 +158,7 @@ function WorkflowActions({
     }
   })
   const field = (name: string) => fields[name] || ''
+  const demoOnlineAllowed = isDemoOnlineEnvironmentAllowed()
 
   const submit = (functionName: string, body: Record<string, unknown>, required: string[], uuidFields: string[] = [], afterSuccess?: () => void) => {
     const missing = required.filter((name) => !field(name).trim())
@@ -164,6 +189,15 @@ function WorkflowActions({
       if (typeof data === 'object' && data !== null) {
         const payload = data as Record<string, unknown>
         if (typeof payload.token === 'string') setIssuedQrToken(payload.token)
+        if (functionName === 'permit-qr' && body.action === 'verify_qr' && typeof payload.details === 'object' && payload.details !== null) {
+          setQrVerificationPopup(payload.details as QrVerificationPayload)
+        }
+        if (functionName === 'driver-vehicle-admin' && (body.action === 'admin_verify_driver' || body.action === 'admin_verify_vehicle')) {
+          const delivery = typeof payload.emailDelivery === 'object' && payload.emailDelivery !== null
+            ? (payload.emailDelivery as VerificationEmailDelivery)
+            : null
+          onEmailDeliveryResult?.(delivery)
+        }
       }
       setMessage('Operation completed: ' + summarizeActionResponse(data))
       onCompleted()
@@ -201,6 +235,119 @@ function WorkflowActions({
 
   const input = (name: string, label: string, placeholder = '') => <label className='desk-field'>{label}<input value={field(name)} onChange={(event) => setField(name, event.target.value)} placeholder={placeholder} /></label>
   const button = (label: string, callback: () => void, secondary = false, extraDisabled = false) => <button className={`desk-button ${secondary ? 'desk-button-secondary' : ''}`} type='button' disabled={busy || extraDisabled} onClick={callback}>{busy ? 'Working…' : label}</button>
+
+  const handleGpsOn = () => {
+    if (busy || driverGpsEnabled || demoGpsEnabled) return
+    onClearGpsExpired()
+    if (driverVerified === false) { setMessage('Your active verified driver profile and vehicle assignment are required before turning GPS ON.'); return }
+    if (!navigator.geolocation) { setMessage('This browser does not provide geolocation.'); return }
+    const reqSeq = ++gpsReqSeqRef.current
+    setBusy(true)
+    setMessage('')
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        if (reqSeq !== gpsReqSeqRef.current) return
+        setBusy(false)
+        void run(
+          'driver-vehicle-admin',
+          { action: 'driver_presence', online: true, latitude: position.coords.latitude, longitude: position.coords.longitude },
+          () => {
+            if (reqSeq === gpsReqSeqRef.current) setDriverGpsEnabled(true)
+          },
+        )
+      },
+      (geoError) => {
+        if (reqSeq !== gpsReqSeqRef.current) return
+        setBusy(false)
+        setDriverGpsEnabled(false)
+        const denied = geoError.code === geoError.PERMISSION_DENIED
+        setMessage(denied
+          ? 'Location permission was denied. GPS remains OFF.'
+          : 'Location permission was unavailable. GPS remains OFF.')
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
+    )
+  }
+
+  const handleGpsOff = () => {
+    gpsReqSeqRef.current += 1
+    const wasDemo = demoGpsEnabled
+    setBusy(false)
+    setDriverGpsEnabled(false)
+    setDemoGpsEnabled(false)
+    onClearGpsExpired()
+    void run('driver-vehicle-admin', { action: wasDemo ? 'driver_demo_presence' : 'driver_presence', online: false })
+  }
+
+  const renderGpsStatusBar = (activeRideBanner = false) => {
+    const liveActive = driverGpsEnabled && !driverGpsStatus.isDemo
+    const countdownDisplay = liveActive ? (driverGpsStatus.remainingSeconds || GPS_SESSION_DURATION_SECONDS) : 0
+    return (
+      <div className={`ps5-gps-bar ${driverGpsStatus.isDemo ? 'ps5-gps-bar-demo' : ''}`} role='status'>
+        <strong>
+          {driverGpsStatus.isDemo
+            ? `DEMO ONLINE MODE (Test Project Only): ${driverGpsStatus.locationLabel || DEMO_DRIVER_GPS_PRESET.label}`
+            : liveActive
+              ? `GPS ON (${activeRideBanner ? 'Active ride · ' : ''}${countdownDisplay}s remaining)`
+              : gpsSessionExpired
+                ? 'GPS OFF · GPS session expired'
+                : `GPS OFF · Status: ${driverGpsStatus.status}`}
+        </strong>
+        <span>
+          {driverGpsStatus.isDemo
+            ? `Lat ${driverGpsStatus.coords?.latitude.toFixed(5)}, Lon ${driverGpsStatus.coords?.longitude.toFixed(5)} · Simulated test coordinates discoverable on litpowfnuuxvriwcculs — real browser GPS is paused`
+            : liveActive
+              ? `${driverGpsStatus.coords ? `Lat ${driverGpsStatus.coords.latitude.toFixed(5)}, Lon ${driverGpsStatus.coords.longitude.toFixed(5)}` : 'Tracking active browser GPS fix…'} · Auto-stops in ${countdownDisplay}s${driverGpsStatus.lastSentAt ? ` · Last sent ${new Date(driverGpsStatus.lastSentAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}` : ''}${driverGpsStatus.errorMessage ? ` · ${driverGpsStatus.errorMessage}` : ''}`
+              : gpsSessionExpired
+                ? `GPS session expired after ${GPS_SESSION_DURATION_SECONDS} seconds. Press GPS ON again to restart live tracking.`
+                : `Real browser GPS is stopped.${driverGpsStatus.errorMessage ? ` ${driverGpsStatus.errorMessage}` : ' Press GPS ON for a 30-second tracking session.'}`}
+        </span>
+      </div>
+    )
+  }
+
+  const renderGpsControls = (requireVerified: boolean) => (
+    <div className='desk-action-row'>
+      <button
+        className='desk-button'
+        type='button'
+        disabled={busy || driverVerified === false || driverGpsEnabled || demoGpsEnabled}
+        onClick={handleGpsOn}
+      >
+        {busy ? 'Working…' : 'GPS ON'}
+      </button>
+      <button
+        className='desk-button desk-button-secondary'
+        type='button'
+        disabled={busy}
+        onClick={handleGpsOff}
+      >
+        {busy ? 'Working…' : 'GPS OFF'}
+      </button>
+      <button
+        className={`desk-button ${!demoGpsEnabled ? 'desk-button-secondary' : ''}`}
+        type='button'
+        disabled={busy || !demoOnlineAllowed || (requireVerified && !demoGpsEnabled && driverVerified === false)}
+        onClick={() => {
+          if (!demoOnlineAllowed) { setMessage('DEMO ONLINE is disabled outside the dedicated test Supabase project.'); return }
+          if (requireVerified && !demoGpsEnabled && driverVerified === false) { setMessage('Your driver profile and vehicle assignment must be verified (active) before going DEMO ONLINE.'); return }
+          const nextOnline = !demoGpsEnabled
+          onClearGpsExpired()
+          void run(
+            'driver-vehicle-admin',
+            { action: 'driver_demo_presence', online: nextOnline },
+            () => {
+              if (nextOnline) setDriverGpsEnabled(false)
+              setDemoGpsEnabled(nextOnline)
+            },
+          )
+        }}
+      >
+        {busy ? 'Working…' : (demoGpsEnabled ? 'Switch DEMO ONLINE off (return to normal GPS)' : 'Go DEMO ONLINE (Shivamogga Bus Stand)')}
+      </button>
+    </div>
+  )
+
   let panel: ReactNode = null
 
   if (role === 'admin' && section === 'verification') {
@@ -323,37 +470,12 @@ function WorkflowActions({
     {driverVerified === false && (
       <div className='desk-inline-error'>
         <strong>Verification required before going online</strong>
-        <span>Unverified or pending drivers cannot publish live availability. Complete your <Link to='/driver/profile'>driver & vehicle profile</Link> and <Link to='/driver/documents'>document uploads</Link>, then wait for Police review and Admin approval.</span>
+        <span>Unverified or pending drivers cannot publish live or DEMO ONLINE availability. Complete your <Link to='/driver/profile'>driver & vehicle profile</Link> and <Link to='/driver/documents'>document uploads</Link>, then wait for Police review and Admin approval.</span>
       </div>
     )}
-    <div className='ps5-gps-bar' role='status'>
-      <strong>Live GPS sharing: {driverGpsStatus.status}</strong>
-      <span>
-        {driverGpsStatus.coords ? `Lat ${driverGpsStatus.coords.latitude.toFixed(5)}, Lon ${driverGpsStatus.coords.longitude.toFixed(5)}` : 'No active GPS fix yet'}
-        {driverGpsStatus.lastSentAt ? ` · Last updated ${new Date(driverGpsStatus.lastSentAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}` : ''}
-        {driverGpsStatus.errorMessage ? ` · ${driverGpsStatus.errorMessage}` : ''}
-      </span>
-    </div>
-    <p className='desk-help'>Going online publishes live GPS coordinates roughly every 30 seconds (every 10 seconds on active rides) and requires an active verified driver profile with an active vehicle assignment.</p>
-    <div className='desk-action-row'>
-      {button(driverGpsEnabled ? 'Live GPS sharing active (30s)' : 'Go online with live GPS (30s updates)', () => {
-        if (driverVerified === false) { setMessage('Your driver profile must be verified (active) before going online.'); return }
-        if (!navigator.geolocation) { setMessage('This browser does not provide geolocation.'); return }
-        navigator.geolocation.getCurrentPosition(
-          (position) => void run(
-            'driver-vehicle-admin',
-            { action: 'driver_presence', online: true, latitude: position.coords.latitude, longitude: position.coords.longitude },
-            () => setDriverGpsEnabled(true),
-          ),
-          () => { setDriverGpsEnabled(false); setMessage('Location permission was unavailable or denied. Driver availability was not changed.') },
-          { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
-        )
-      }, false, driverVerified === false)}
-      {button('Go offline & stop GPS', () => {
-        setDriverGpsEnabled(false)
-        void run('driver-vehicle-admin', { action: 'driver_presence', online: false })
-      }, true)}
-    </div>
+    {renderGpsStatusBar(false)}
+    <p className='desk-help'>GPS ON runs an authenticated 30-second live tracking session (`driver_presence`) and stops automatically when the timer reaches 0. Requires an active verified driver profile and active vehicle assignment. DEMO ONLINE stays restricted to test project `litpowfnuuxvriwcculs`.</p>
+    {renderGpsControls(true)}
   </>
   else if (role === 'driver' && section === 'ride-requests') panel = <>
     {driverVerified === false && (
@@ -371,16 +493,8 @@ function WorkflowActions({
     <p className='desk-help'>Driver acceptance is not final ride confirmation. The passenger has a separate two-minute confirmation step.</p>
   </>
   else if (role === 'driver' && section === 'rides') panel = <>
-    <div className='ps5-gps-bar' role='status'>
-      <strong>Active ride GPS (10s interval): {driverGpsStatus.status}</strong>
-      <span>
-        {driverGpsStatus.coords ? `Lat ${driverGpsStatus.coords.latitude.toFixed(5)}, Lon ${driverGpsStatus.coords.longitude.toFixed(5)}` : 'Toggle GPS sharing below or on Availability while on a confirmed/in-progress ride'}
-        {driverGpsStatus.errorMessage ? ` · ${driverGpsStatus.errorMessage}` : ''}
-      </span>
-    </div>
-    <div className='desk-action-row'>
-      {button(driverGpsEnabled ? 'Stop active ride GPS sharing' : 'Share live ride GPS (10s)', () => setDriverGpsEnabled(!driverGpsEnabled), driverGpsEnabled)}
-    </div>
+    {renderGpsStatusBar(true)}
+    {renderGpsControls(false)}
     <div className='desk-subdivider' />
     {input('bookingId', 'Confirmed booking UUID', 'Click Use ID on a ride row')}
     {input('otp', 'Six-digit pickup OTP', '6 digits from passenger')}
@@ -424,15 +538,62 @@ function WorkflowActions({
   </>
   else if (role === 'driver' && section === 'night-permit') panel = <>
     {input('vehicleId', 'Assigned vehicle UUID', 'Click Use ID on your vehicle assignment')}
-    {input('validFrom', 'Valid from (ISO timestamp)', '2026-12-30T22:00:00+05:30')}
-    {input('validUntil', 'Valid until (ISO timestamp)', '2026-12-31T06:00:00+05:30')}
+    <label className='desk-field'>Valid from (Asia/Kolkata IST)
+      <input
+        type='datetime-local'
+        value={field('validFrom')}
+        onChange={(event) => setField('validFrom', event.target.value)}
+      />
+    </label>
+    <label className='desk-field'>Valid until (Asia/Kolkata IST)
+      <input
+        type='datetime-local'
+        value={field('validUntil')}
+        onChange={(event) => setField('validUntil', event.target.value)}
+      />
+    </label>
     {input('purpose', 'Purpose')}
-    <div className='desk-action-row'>{button('Request night permit', () => submit('permit-qr', { action: 'request_permit', vehicleId: field('vehicleId').trim(), validFrom: field('validFrom').trim(), validUntil: field('validUntil').trim(), purpose: field('purpose') }, ['vehicleId', 'validFrom', 'validUntil', 'purpose'], ['vehicleId']))}</div>
+    <div className='desk-action-row'>
+      <button
+        className='desk-button desk-button-secondary'
+        type='button'
+        disabled={busy}
+        onClick={() => {
+          const tonight = getTonightIstWindowInputs()
+          setField('validFrom', tonight.validFrom)
+          setField('validUntil', tonight.validUntil)
+        }}
+      >
+        Fill tonight (10 PM – 6 AM IST)
+      </button>
+      {button('Request night permit', () => {
+        const rawFrom = field('validFrom').trim()
+        const rawUntil = field('validUntil').trim()
+        if (!field('vehicleId').trim() || !rawFrom || !rawUntil || !field('purpose').trim()) {
+          setMessage('Select your vehicle, valid-from/valid-until date & time, and enter purpose.')
+          return
+        }
+        const toIstIso = (v: string) => (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(v) ? `${v.length === 16 ? `${v}:00` : v}+05:30` : v)
+        const fromIso = toIstIso(rawFrom)
+        const untilIso = toIstIso(rawUntil)
+        const fromMs = Date.parse(fromIso)
+        const untilMs = Date.parse(untilIso)
+        if (!Number.isFinite(fromMs) || !Number.isFinite(untilMs)) {
+          setMessage('Select valid date and time values for night permit validity.')
+          return
+        }
+        if (untilMs <= fromMs) {
+          setMessage('Valid-until time must be later than valid-from time.')
+          return
+        }
+        submit('permit-qr', { action: 'request_permit', vehicleId: field('vehicleId').trim(), validFrom: fromIso, validUntil: untilIso, purpose: field('purpose') }, ['vehicleId', 'validFrom', 'validUntil', 'purpose'], ['vehicleId'])
+      })}
+    </div>
     <div className='desk-subdivider' />
     {input('permitId', 'Approved permit UUID', 'Click Use ID on an approved permit row')}
     {button('Request opaque QR credential', () => submit('permit-qr', { action: 'issue_qr', permitId: field('permitId').trim() }, ['permitId'], ['permitId']))}
     {issuedQrToken && <QrTokenDisplay token={issuedQrToken} />}
-    <p className='desk-help'>QR issuance fails closed unless `PS5_QR_ISSUER_ROLES` is configured on the server. Regeneration automatically revokes your prior credential.</p>
+    <p className='desk-help'>Permit times default to Asia/Kolkata (+05:30). QR issuance fails closed unless `PS5_QR_ISSUER_ROLES` is configured on the server. Regeneration automatically revokes your prior credential.</p>
   </>
   else if (role === 'passenger' && section === 'book') {
     const stands = loadedRows.auto_stands ?? []
@@ -522,7 +683,10 @@ function WorkflowActions({
   ) : null
 
   if (!panel) return null
-  return <section className='desk-panel'><div className='desk-panel-head'><div><h2>Available actions</h2><p>Trusted backend operations only</p></div><span className='desk-status'>{busy ? 'processing' : 'ready'}</span></div><div className='desk-form-grid'>{panel}</div>{message && <div className={message.startsWith('Operation completed:') ? 'desk-response' : 'desk-inline-error'} role='status'>{message}</div>}</section>
+  return <>
+    <section className='desk-panel'><div className='desk-panel-head'><div><h2>Available actions</h2><p>Trusted backend operations only</p></div><span className='desk-status'>{busy ? 'processing' : 'ready'}</span></div><div className='desk-form-grid'>{panel}</div>{message && <div className={message.startsWith('Operation completed:') ? 'desk-response' : 'desk-inline-error'} role='status'>{message}</div>}</section>
+    <QrVerificationPopup roleView='police' details={qrVerificationPopup} onClose={() => setQrVerificationPopup(null)} />
+  </>
 }
 
 export function RoleWorkspacePage({ role, section = '', preview = false }: { role: RoleKey; section?: string; preview?: boolean }) {
@@ -547,8 +711,11 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
   })
   const [pickTarget, setPickTarget] = useState<'pickup' | 'dropoff' | null>(null)
   const [driverGpsEnabled, setDriverGpsEnabled] = useState(false)
+  const [demoGpsEnabled, setDemoGpsEnabled] = useState(false)
+  const [gpsSessionExpired, setGpsSessionExpired] = useState(false)
   const [driverGpsNotice, setDriverGpsNotice] = useState('')
-  const [assignedDriverLoc, setAssignedDriverLoc] = useState<{ bookingId: string; lat: number; lon: number; observedAt?: string } | null>(null)
+  const [latestVerificationEmail, setLatestVerificationEmail] = useState<VerificationEmailDelivery | null>(null)
+  const [assignedDriverLoc, setAssignedDriverLoc] = useState<{ bookingId: string; lat: number; lon: number; observedAt?: string; isDemo?: boolean; locationLabel?: string | null } | null>(null)
 
   const scopeKey = `${role}:${section}`
   const selectedRowId = selectionByScope.scope === scopeKey ? selectionByScope.id : ''
@@ -603,19 +770,30 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
   }, [role, loadedRows.drivers])
 
   const updateDriverGpsEnabled = useCallback((next: boolean) => {
-    if (next) setDriverGpsNotice('')
+    if (next) {
+      setDriverGpsNotice('')
+      setGpsSessionExpired(false)
+    }
     setDriverGpsEnabled(next)
   }, [])
 
   const handleDriverGpsRejected = useCallback((reason: string) => {
     setDriverGpsEnabled(false)
+    setGpsSessionExpired(false)
     setDriverGpsNotice(reason)
+  }, [])
+
+  const handleDriverGpsExpired = useCallback(() => {
+    setDriverGpsEnabled(false)
+    setGpsSessionExpired(true)
   }, [])
 
   const driverGpsStatus = useDriverGpsPublisher({
     enabled: effectiveMode === 'live' && role === 'driver' && driverGpsEnabled && driverVerified !== false,
+    demoMode: effectiveMode === 'live' && role === 'driver' && demoGpsEnabled,
     activeRide: driverActiveRide,
     onRejected: handleDriverGpsRejected,
+    onExpired: handleDriverGpsExpired,
   })
 
   const activeBookingForStepper = useMemo(() => {
@@ -624,6 +802,29 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     if (!bookings.length) return null
     return bookings.find((entry) => entry.id === fields.bookingId) ?? bookings[0]
   }, [role, section, loadedRows, fields.bookingId])
+
+  const fallbackPassengerBooking = useMemo<PassengerBookingSummary | null>(() => {
+    if (role !== 'passenger' || section !== 'bookings') return null
+    const bookings = loadedRows.ride_bookings ?? []
+    if (!bookings.length) return null
+    const preferred = (selectedTable === 'ride_bookings' && selectedRowId
+      ? bookings.find((entry) => entry.id === selectedRowId)
+      : undefined)
+      ?? bookings.find((entry) => typeof entry.status === 'string' && ['awaiting_passenger_confirmation', 'offering', 'requested', 'confirmed', 'in_progress'].includes(entry.status))
+      ?? bookings[0]
+    if (!preferred || typeof preferred.id !== 'string' || typeof preferred.status !== 'string') return null
+    return {
+      id: preferred.id,
+      status: preferred.status,
+      pickupLabel: typeof preferred.pickup_label === 'string' ? preferred.pickup_label : null,
+      dropoffLabel: typeof preferred.dropoff_label === 'string' ? preferred.dropoff_label : null,
+      routeDistanceKm: typeof preferred.route_distance_km === 'number' || typeof preferred.route_distance_km === 'string' ? preferred.route_distance_km : null,
+      requestedAt: typeof preferred.requested_at === 'string' ? preferred.requested_at : null,
+      passengerConfirmedAt: typeof preferred.passenger_confirmed_at === 'string' ? preferred.passenger_confirmed_at : null,
+      rideStartedAt: typeof preferred.ride_started_at === 'string' ? preferred.ride_started_at : null,
+      cancellationReason: typeof preferred.cancellation_reason === 'string' ? preferred.cancellation_reason : null,
+    }
+  }, [role, section, loadedRows.ride_bookings, selectedTable, selectedRowId])
 
   const activeBookingId = typeof activeBookingForStepper?.id === 'string' ? activeBookingForStepper.id : ''
   const activeBookingStatus = typeof activeBookingForStepper?.status === 'string' ? activeBookingForStepper.status : ''
@@ -644,9 +845,16 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
         })
         if (!active || result.error) return
         const data = result.data
-        const loc = (data as { location?: { latitude?: number; longitude?: number; observedAt?: string } | null } | null)?.location
+        const loc = (data as { location?: { latitude?: number; longitude?: number; observedAt?: string; isDemo?: boolean; locationLabel?: string | null } | null } | null)?.location
         if (loc && typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
-          setAssignedDriverLoc({ bookingId: activeBookingId, lat: loc.latitude, lon: loc.longitude, observedAt: loc.observedAt })
+          setAssignedDriverLoc({
+            bookingId: activeBookingId,
+            lat: loc.latitude,
+            lon: loc.longitude,
+            observedAt: loc.observedAt,
+            isDemo: Boolean(loc.isDemo),
+            locationLabel: typeof loc.locationLabel === 'string' ? loc.locationLabel : null,
+          })
         }
       } catch {
         // Ignore transient location polling failures.
@@ -665,7 +873,12 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     if ((status !== 'confirmed' && status !== 'in_progress') || !assignedDriverLoc || assignedDriverLoc.bookingId !== activeBookingForStepper.id) {
       return null
     }
-    return { lat: assignedDriverLoc.lat, lon: assignedDriverLoc.lon, observedAt: assignedDriverLoc.observedAt }
+    return {
+      lat: assignedDriverLoc.lat,
+      lon: assignedDriverLoc.lon,
+      observedAt: assignedDriverLoc.observedAt,
+      label: assignedDriverLoc.isDemo ? `DEMO DRIVER GPS: ${assignedDriverLoc.locationLabel || DEMO_DRIVER_GPS_PRESET.label}` : undefined,
+    }
   }, [effectiveMode, role, section, activeBookingForStepper, assignedDriverLoc])
 
   const handleSelectRow = useCallback((table: string, row: Record<string, unknown>) => {
@@ -825,11 +1038,13 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
     {effectiveMode === 'live' && role === 'driver' && (section === 'availability' || section === 'rides') && (
       <LiveMapPanel
         title={section === 'rides' ? 'Active ride & driver GPS map' : 'Driver live GPS & stands map'}
-        subtitle='Shows your live browser GPS position (only while sharing is enabled) and Shivamogga auto stands'
+        subtitle={driverGpsStatus.isDemo
+          ? `DEMO ONLINE MODE active on test project: ${driverGpsStatus.locationLabel || DEMO_DRIVER_GPS_PRESET.label} (${DEMO_DRIVER_GPS_PRESET.latitude}, ${DEMO_DRIVER_GPS_PRESET.longitude}) — real browser GPS paused`
+          : 'Shows your live browser GPS position (only while sharing is enabled) and Shivamogga auto stands'}
         stands={mapStands}
         pickup={bookingPickupPoint}
         dropoff={bookingDropoffPoint}
-        driverLocation={driverGpsStatus.coords ? { lat: driverGpsStatus.coords.latitude, lon: driverGpsStatus.coords.longitude, observedAt: driverGpsStatus.lastSentAt ?? undefined } : null}
+        driverLocation={driverGpsStatus.coords ? { lat: driverGpsStatus.coords.latitude, lon: driverGpsStatus.coords.longitude, label: driverGpsStatus.isDemo ? `DEMO ONLINE: ${DEMO_DRIVER_GPS_PRESET.label}` : undefined, observedAt: driverGpsStatus.lastSentAt ?? undefined } : null}
       />
     )}
     {effectiveMode === 'live' && section && (
@@ -852,27 +1067,42 @@ export function RoleWorkspacePage({ role, section = '', preview = false }: { rol
           setPickTarget={setPickTarget}
           driverGpsEnabled={driverGpsEnabled}
           setDriverGpsEnabled={updateDriverGpsEnabled}
+          demoGpsEnabled={demoGpsEnabled}
+          setDemoGpsEnabled={setDemoGpsEnabled}
+          gpsSessionExpired={gpsSessionExpired}
+          onClearGpsExpired={() => setGpsSessionExpired(false)}
           driverGpsStatus={driverGpsStatus}
           selectedDoc={selectedDoc}
           driverVerified={driverVerified}
+          onEmailDeliveryResult={setLatestVerificationEmail}
           onCompleted={triggerRefresh}
         />
+        {role === 'admin' && section === 'verification' && (
+          <AdminVerificationEmailPanel
+            refreshToken={recordsVersion}
+            latestDelivery={latestVerificationEmail}
+            onDeliveryUpdated={setLatestVerificationEmail}
+            onCompleted={triggerRefresh}
+          />
+        )}
         {role === 'admin' && section === 'users' && <AdminUsersPanel onCompleted={triggerRefresh} />}
         {role === 'admin' && section === 'fares' && <AdminFarePolicyPanel selectedFareId={selectedTable === 'fare_rules' ? selectedRowId : ''} onCompleted={triggerRefresh} />}
         {role === 'admin' && section === 'stands' && <AdminStandsPanel stands={loadedRows.auto_stands ?? []} selectedStand={selectedTable === 'auto_stands' ? selectedRow : null} onCompleted={triggerRefresh} />}
         {role === 'admin' && section === 'rides' && <AdminRidesOversightPanel />}
-        {role === 'admin' && section === 'cases' && <AdminCasesPanel selectedRowId={selectedRowId} selectedTable={selectedTable} onCompleted={triggerRefresh} />}
+        {role === 'admin' && section === 'cases' && <AdminCasesPanel selectedRowId={selectedRowId} selectedTable={selectedTable} loadedRows={loadedRows} refreshToken={recordsVersion} onCompleted={triggerRefresh} />}
         {role === 'admin' && section === 'reports' && <AdminReportsPanel />}
         {role === 'police' && section === 'inspections' && <PoliceEnforcementPanel selectedRowId={selectedRowId} selectedTable={selectedTable} onCompleted={triggerRefresh} />}
-        {role === 'police' && section === 'complaints' && <PoliceComplaintsPanel selectedRowId={selectedRowId} selectedTable={selectedTable} onCompleted={triggerRefresh} />}
+        {role === 'police' && section === 'complaints' && <PoliceComplaintsPanel selectedRowId={selectedRowId} selectedTable={selectedTable} loadedRows={loadedRows} refreshToken={recordsVersion} onCompleted={triggerRefresh} />}
         {role === 'driver' && section === 'profile' && <DriverProfileVehiclePanel onCompleted={triggerRefresh} />}
         {role === 'driver' && section === 'documents' && <>
           <DriverProfilePhotoSection existingPhotoRow={driverPhotoRow} onCompleted={triggerRefresh} />
           <DriverDocumentsUploadPanel selectedVehicleId={selectedTable === 'vehicles' ? selectedRowId : ''} hasDriverPhotograph={hasDriverPhotograph} onCompleted={triggerRefresh} />
         </>}
-        {role === 'passenger' && section === 'bookings' && (
+        {role === 'passenger' && (section === 'bookings' || section === 'book') && (
           <PassengerBookingPanel
-            selectedBookingId={selectedTable === 'ride_bookings' ? selectedRowId : undefined}
+            selectedBookingId={section === 'bookings' && selectedTable === 'ride_bookings' ? selectedRowId : undefined}
+            fallbackBooking={section === 'bookings' ? fallbackPassengerBooking : null}
+            hideWhenEmpty={section === 'book'}
             refreshToken={recordsVersion}
             onCompleted={triggerRefresh}
           />

@@ -22,10 +22,10 @@ const sources: Record<string, LiveSource[]> = {
     { title: 'Fare receipts (admin oversight)', table: 'fare_records', columns: 'id,ride_booking_id,driver_id,vehicle_id,route_distance_km,ride_started_at,policy_version,night_surcharge_applied,amount,currency,issued_at', orderBy: { column: 'issued_at' } },
   ],
   'admin:cases': [
-    { title: 'Complaints', table: 'grievances', columns: 'id,reference_number,category,subject,status,assigned_to,created_at', orderBy: { column: 'created_at' } },
-    { title: 'Complaint updates', table: 'grievance_updates', columns: 'id,grievance_id,update_type,old_status,new_status,visibility,created_at', orderBy: { column: 'created_at' } },
+    { title: 'Complaints', table: 'grievances', columns: 'id,reference_number,category,subject,description,status,assigned_to,assigned_at,resolved_at,ride_booking_id,fare_record_id,related_driver_id,created_at', orderBy: { column: 'created_at' } },
+    { title: 'Complaint updates', table: 'grievance_updates', columns: 'id,grievance_id,author_user_id,update_type,body,old_status,new_status,visibility,created_at', orderBy: { column: 'created_at' } },
     { title: 'Complaint evidence metadata', table: 'grievance_evidence', columns: 'id,grievance_id,media_type,byte_size,created_at', orderBy: { column: 'created_at' } },
-    { title: 'Emergency reports', table: 'emergency_reports', columns: 'id,reference_number,ride_booking_id,report_type,status,received_at,created_at', orderBy: { column: 'created_at' } },
+    { title: 'Emergency reports', table: 'emergency_reports', columns: 'id,reference_number,ride_booking_id,report_type,description,latitude,longitude,status,assigned_responder_id,received_at,resolved_at,created_at', orderBy: { column: 'created_at' } },
     { title: 'Emergency evidence metadata', table: 'emergency_report_evidence', columns: 'id,emergency_report_id,media_type,byte_size,created_at', orderBy: { column: 'created_at' } },
   ],
   'admin:audit-logs': [
@@ -60,8 +60,9 @@ const sources: Record<string, LiveSource[]> = {
     { title: 'Evidence metadata', table: 'evidence', columns: 'id,inspection_id,violation_id,enforcement_action_id,media_type,byte_size,created_at', orderBy: { column: 'created_at' } },
   ],
   'police:complaints': [
-    { title: 'Assigned complaints', table: 'grievances', columns: 'id,reference_number,category,subject,status,created_at', orderBy: { column: 'created_at' } },
-    { title: 'Assigned emergency reports', table: 'emergency_reports', columns: 'id,reference_number,ride_booking_id,report_type,status,received_at,created_at', orderBy: { column: 'created_at' } },
+    { title: 'Assigned complaints', table: 'grievances', columns: 'id,reference_number,category,subject,description,status,assigned_to,assigned_at,resolved_at,ride_booking_id,created_at', orderBy: { column: 'created_at' } },
+    { title: 'Assigned complaint updates', table: 'grievance_updates', columns: 'id,grievance_id,author_user_id,update_type,body,old_status,new_status,visibility,created_at', orderBy: { column: 'created_at' } },
+    { title: 'Assigned emergency reports', table: 'emergency_reports', columns: 'id,reference_number,ride_booking_id,report_type,description,latitude,longitude,status,assigned_responder_id,received_at,resolved_at,created_at', orderBy: { column: 'created_at' } },
   ],
   'driver:': [
     { title: 'My driver profile', table: 'drivers', columns: 'id,license_state,status,police_reviewed_at,verified_at,suspended_at,created_at', orderBy: { column: 'created_at' } },
@@ -73,6 +74,7 @@ const sources: Record<string, LiveSource[]> = {
     { title: 'My driver profile', table: 'drivers', columns: 'id,license_state,status,police_reviewed_at,verified_at,suspended_at,created_at', orderBy: { column: 'created_at' } },
     { title: 'Vehicle assignment history', table: 'vehicle_driver_assignments', columns: 'id,driver_id,vehicle_id,assigned_at,unassigned_at', orderBy: { column: 'assigned_at' } },
     { title: 'Assigned vehicle details', table: 'vehicles', columns: 'id,registration_number,vehicle_type,make_model,capacity,status', orderBy: { column: 'created_at' } },
+    { title: 'My notifications', table: 'notifications', columns: 'id,notification_type,title,body,entity_type,entity_id,read_at,created_at', orderBy: { column: 'created_at' } },
   ],
   'driver:documents': [
     { title: 'My driver documents', table: 'driver_documents', columns: 'id,document_type,storage_bucket,storage_path,status,document_number_last4,expires_on,reviewed_at,created_at', orderBy: { column: 'created_at' } },

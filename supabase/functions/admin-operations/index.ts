@@ -169,28 +169,137 @@ serve(async (request) => {
       return jsonResponse(request, 200, { ok: true, stand: result.data })
     }
 
-    case 'update_grievance':
+    case 'list_case_assignees': {
       await enforceRateLimit(context, 'admin_verification')
+      const { data: roleRows, error: rolesError } = await context.db
+        .from('user_roles')
+        .select('user_id, role')
+        .in('role', ['police', 'admin'])
+        .is('revoked_at', null)
+      if (rolesError) throw new AuthError('Unable to load authorised assignees', 503)
+      const userIds = Array.from(new Set((roleRows ?? []).map((row) => String(row.user_id))))
+      const { data: profileRows, error: profilesError } = userIds.length
+        ? await context.db
+          .from('profiles')
+          .select('id, display_name, email, account_status')
+          .in('id', userIds)
+          .eq('account_status', 'active')
+        : { data: [], error: null }
+      if (profilesError) throw new AuthError('Unable to load assignee profiles', 503)
+      const profileMap = new Map((profileRows ?? []).map((p) => [String(p.id), p]))
+      const assignees = (roleRows ?? [])
+        .map((row) => {
+          const p = profileMap.get(String(row.user_id))
+          if (!p) return null
+          return {
+            id: String(p.id),
+            display_name: typeof p.display_name === 'string' && p.display_name.trim() ? p.display_name.trim() : 'Staff Officer',
+            email: typeof p.email === 'string' ? p.email : null,
+            role: row.role,
+          }
+        })
+        .filter((entry): entry is { id: string; display_name: string; email: string | null; role: string } => Boolean(entry))
+        .sort((a, b) => a.display_name.localeCompare(b.display_name))
+      return jsonResponse(request, 200, { ok: true, assignees })
+    }
+
+    case 'list_emergency_notes': {
+      await enforceRateLimit(context, 'admin_verification')
+      const emergencyId = optionalUuid(body.emergencyId, 'emergencyId')
+      let query = context.db
+        .from('audit_logs')
+        .select('id, actor_user_id, actor_role, action, entity_id, after_data, created_at')
+        .eq('entity_type', 'emergency_reports')
+        .in('action', ['emergency.updated', 'emergency.response_note'])
+        .order('created_at', { ascending: false })
+        .limit(50)
+      if (emergencyId) query = query.eq('entity_id', emergencyId)
+      const { data: noteRows, error: notesError } = await query
+      if (notesError) throw new AuthError('Unable to load emergency notes', 503)
+      return jsonResponse(request, 200, { ok: true, notes: noteRows ?? [] })
+    }
+
+    case 'update_grievance': {
+      await enforceRateLimit(context, 'admin_verification')
+      const grievanceId = requiredUuid(body.grievanceId, 'grievanceId')
+      const nextStatus = requiredString(body.status, 'status', 32)
+      const assignedTo = optionalUuid(body.assignedTo, 'assignedTo')
+      const noteText = optionalText(body.note, 2000)
+
+      const { data: existingGrievance } = await context.db
+        .from('grievances')
+        .select('assigned_to, status')
+        .eq('id', grievanceId)
+        .maybeSingle()
+
       result = await context.db.rpc('admin_update_grievance', {
         p_admin_user_id: adminId,
-        p_grievance_id: requiredUuid(body.grievanceId, 'grievanceId'),
-        p_status: requiredString(body.status, 'status', 32),
-        p_assigned_to: optionalUuid(body.assignedTo, 'assignedTo'),
-        p_note: optionalText(body.note, 2000),
+        p_grievance_id: grievanceId,
+        p_status: nextStatus,
+        p_assigned_to: assignedTo,
+        p_note: noteText,
       })
       if (result.error) safeRpcError(result.error, 'admin_update_grievance')
-      return jsonResponse(request, 200, { ok: true, grievance: result.data })
 
-    case 'update_emergency':
+      let updatedGrievance = result.data
+      const isReassigned = Boolean(assignedTo && existingGrievance?.assigned_to && existingGrievance.assigned_to !== assignedTo)
+      if (isReassigned) {
+        const { data: refreshed } = await context.db
+          .from('grievances')
+          .update({ assigned_at: new Date().toISOString() })
+          .eq('id', grievanceId)
+          .select('*')
+          .maybeSingle()
+        if (refreshed) updatedGrievance = refreshed
+      }
+      await context.db.from('audit_logs').insert({
+        actor_user_id: adminId,
+        actor_role: 'admin',
+        action: isReassigned ? 'grievance.reassigned' : 'grievance.updated',
+        entity_type: 'grievances',
+        entity_id: grievanceId,
+        before_data: existingGrievance ?? null,
+        after_data: { status: nextStatus, assigned_to: assignedTo ?? existingGrievance?.assigned_to ?? null },
+      })
+      return jsonResponse(request, 200, { ok: true, grievance: updatedGrievance })
+    }
+
+    case 'update_emergency': {
       await enforceRateLimit(context, 'admin_verification')
+      const emergencyId = requiredUuid(body.emergencyId, 'emergencyId')
+      const nextStatus = requiredString(body.status, 'status', 32)
+      const assignedResponderId = optionalUuid(body.assignedResponderId, 'assignedResponderId')
+      const noteText = optionalText(body.note, 2000)
+
+      const { data: existingEmergency } = await context.db
+        .from('emergency_reports')
+        .select('assigned_responder_id, status')
+        .eq('id', emergencyId)
+        .maybeSingle()
+
       result = await context.db.rpc('admin_update_emergency', {
         p_admin_user_id: adminId,
-        p_emergency_id: requiredUuid(body.emergencyId, 'emergencyId'),
-        p_status: requiredString(body.status, 'status', 32),
-        p_assigned_responder_id: optionalUuid(body.assignedResponderId, 'assignedResponderId'),
+        p_emergency_id: emergencyId,
+        p_status: nextStatus,
+        p_assigned_responder_id: assignedResponderId,
       })
       if (result.error) safeRpcError(result.error, 'admin_update_emergency')
+
+      await context.db.from('audit_logs').insert({
+        actor_user_id: adminId,
+        actor_role: 'admin',
+        action: noteText ? 'emergency.response_note' : 'emergency.updated',
+        entity_type: 'emergency_reports',
+        entity_id: emergencyId,
+        before_data: existingEmergency ?? null,
+        after_data: {
+          status: nextStatus,
+          assigned_responder_id: assignedResponderId ?? existingEmergency?.assigned_responder_id ?? null,
+          ...(noteText ? { note: noteText } : {}),
+        },
+      })
       return jsonResponse(request, 200, { ok: true, emergency: result.data })
+    }
 
     case 'operational_summary':
       await enforceRateLimit(context, 'admin_verification')

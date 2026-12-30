@@ -1,6 +1,7 @@
 import { getServiceClient } from '../_shared/supabase.ts'
 import { constantTimeSecretEqual } from '../_shared/crypto.ts'
 import { dispatchNext } from '../_shared/dispatch.ts'
+import { processDueVerificationEmailRetries } from '../_shared/notifications.ts'
 
 function response(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -46,7 +47,20 @@ Deno.serve(async (request) => {
       const next = await dispatchNext(db, booking.id)
       advanced.push({ bookingId: booking.id, status: next.status })
     }
-    return response(200, { ok: true, expiredOffers: expired?.length ?? 0, processedBookings: advanced.length })
+    let emailRetries: Array<{ notificationId: string; status: string }> = []
+    try {
+      emailRetries = await processDueVerificationEmailRetries(db, batchSize)
+    } catch (retryError) {
+      console.error('PS-5 verification email retry batch warning', {
+        error: retryError instanceof Error ? retryError.message.slice(0, 100) : 'unknown',
+      })
+    }
+    return response(200, {
+      ok: true,
+      expiredOffers: expired?.length ?? 0,
+      processedBookings: advanced.length,
+      verificationEmailRetries: emailRetries.length,
+    })
   } catch (error) {
     console.error('PS-5 ride worker failed', { error: error instanceof Error ? error.message.slice(0, 100) : 'unknown' })
     return response(503, { error: 'Worker batch could not be completed' })

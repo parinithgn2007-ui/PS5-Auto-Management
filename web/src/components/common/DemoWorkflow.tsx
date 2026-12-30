@@ -18,6 +18,7 @@ import {
 } from './demo-workflow-store'
 import type { DemoState } from './demo-workflow-store'
 import { createClientUuid } from './edge-function-utils'
+import { DEMO_ADMIN_FARE_RECEIPTS } from './demo-fare-receipts'
 import { policeDemoSections } from './police-demo-content'
 import { driverDemoSections, passengerDemoSections } from './role-demo-content'
 
@@ -27,7 +28,7 @@ const adminDemoSections: Record<string, { title: string; action: string; rows: A
   verification: { title: 'Driver and vehicle verification · sample queue', action: 'Add local review note', rows: [['DEMO-D-001', 'Sample driver record', 'Pending · demo only'], ['DEMO-V-001', 'Sample vehicle record', 'Pending · demo only']] },
   fares: { title: 'Fare policy · sample proposal', action: 'Add local fare proposal note', rows: [['DEMO-F-02', 'District fare policy draft', 'Not approved or active'], ['Approved baseline', '₹40 / first 1.5 km', '30% night surcharge · 10 km limit']] },
   stands: { title: 'Auto stands · sample directory', action: 'Add local stand note', rows: [['DEMO-ST-001', 'Sample Central Stand', 'Illustrative location'], ['DEMO-ST-002', 'Sample Market Stand', 'Illustrative location']] },
-  rides: { title: 'Rides and payments · sample monitoring', action: 'Add local ride observation', rows: [['DEMO-R-001', 'Sample ride record', 'Demo status only'], ['DEMO-P-001', 'Sample cash payment', 'Pending · never marked paid']] },
+  rides: { title: 'Fare Receipts (Admin Oversight) · DEMO samples', action: 'Add local ride observation', rows: DEMO_ADMIN_FARE_RECEIPTS.map((r) => [r.receiptId, `${r.distanceKm} km · ₹${r.totalFareInr} (${r.paymentMethod})`, `${r.demoLabel} · ${r.paymentStatus} · ${r.rideStatus}`]) },
   cases: { title: 'Complaints and emergencies · sample queue', action: 'Add local case note', rows: [['DEMO-C-001', 'Sample complaint', 'Demo queue only'], ['DEMO-E-001', 'Sample emergency report', 'No responder or outcome implied']] },
   reports: { title: 'Reports · illustrative preview', action: 'Add local report note', rows: [['DEMO-REPORT-01', 'Sample service summary', 'Not derived from live records'], ['Data boundary', 'No live report endpoint', 'Use authorized backend reporting']] },
   'audit-logs': { title: 'Audit logs · local walkthrough', action: 'Add local audit walkthrough note', rows: [['DEMO-A-001', 'Illustrative event label', 'Not a real audit event'], ['Integrity', 'Live audit records are read-only', 'This note stays in demo storage']] },

@@ -301,11 +301,45 @@ export function summarizeActionResponse(data: unknown): string {
   if (isRecord(data.result) && data.result.submitted === true) {
     return 'Documents and driver photograph submitted for Police review and Admin verification.'
   }
+  if (isRecord(data.result) && 'isDemo' in data.result && typeof data.result.online === 'boolean') {
+    return data.result.online
+      ? `DEMO ONLINE active at ${String(data.result.locationLabel ?? 'Shivamogga Bus Stand, Karnataka')} (${String(data.result.latitude ?? 13.92899)}, ${String(data.result.longitude ?? 75.56807)}).`
+      : 'DEMO ONLINE switched off. Returned to normal GPS controls.'
+  }
+  if (isRecord(data.emailDelivery)) {
+    const emailStatus = data.emailDelivery.status
+    const emailStatusText = emailStatus === 'sent' || emailStatus === 'delivered'
+      ? 'Email sent successfully.'
+      : emailStatus === 'pending'
+        ? 'Email pending.'
+        : 'Email delivery failed.'
+    const errCode = typeof data.emailDelivery.lastErrorCode === 'string' && data.emailDelivery.lastErrorCode.trim()
+      ? ` (${data.emailDelivery.lastErrorCode.trim()})`
+      : ''
+    const hasApprovalEntity = isRecord(data.result)
+    return hasApprovalEntity
+      ? `Approval successful. ${emailStatusText}${errCode}`
+      : `${emailStatusText}${errCode}`
+  }
+  if (typeof data.dispatchStatus === 'string') {
+    return data.dispatchStatus === 'no_driver_available'
+      ? 'Driver offer declined. No additional eligible driver is currently available.'
+      : 'Driver offer declined. Searching for the next eligible driver.'
+  }
   if (typeof data.result === 'string') {
+    if (data.result === 'booking_cancelled') {
+      return 'BOOKING CANCELLED. Booking history is preserved and you can book another ride.'
+    }
     if (isRecord(data.details)) {
+      const overall = typeof data.details.overallStatus === 'string' ? ` · Overall: ${data.details.overallStatus.replaceAll('_', ' ')}` : ''
       const reg = typeof data.details.registrationNumber === 'string' ? ` · Vehicle: ${data.details.registrationNumber}` : ''
-      const permit = typeof data.details.permitStatus === 'string' ? ` · Permit: ${data.details.permitStatus}` : ''
-      return `Verification result: ${data.result}${reg}${permit}.`
+      const npStatus = typeof data.details.nightPermitStatus === 'string'
+        ? data.details.nightPermitStatus.replaceAll('_', ' ')
+        : typeof data.details.permitStatus === 'string'
+          ? data.details.permitStatus
+          : ''
+      const permit = npStatus ? ` · Night Permit: ${npStatus}` : ''
+      return `Verification result: ${data.result}${overall}${reg}${permit}.`
     }
     return `Backend result: ${data.result}.`
   }

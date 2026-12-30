@@ -157,7 +157,9 @@ export function LiveRecords({
         })
       }
       try {
-        const next = await Promise.all(uniqueItems.map(async (source) => {
+        const grouped: Record<string, Record<string, unknown>[]> = {}
+        const settled = await Promise.all(uniqueItems.map(async (source, index) => {
+          let entry: { source: LiveSource; rows: Record<string, unknown>[]; error?: string; loading: boolean }
           try {
             let query = client.from(source.table).select(source.columns)
             if (source.orderBy) query = query.order(source.orderBy.column, { ascending: source.orderBy.ascending ?? false })
@@ -166,25 +168,39 @@ export function LiveRecords({
               LIVE_QUERY_TIMEOUT_MS,
               `Loading ${source.title} timed out.`,
             )
-            return { source, rows: (data ?? []) as unknown as Record<string, unknown>[], error: error?.message, loading: false }
+            entry = { source, rows: (data ?? []) as unknown as Record<string, unknown>[], error: error?.message, loading: false }
           } catch (sourceError) {
-            return {
+            entry = {
               source,
               rows: [],
               error: sourceError instanceof Error ? sourceError.message : 'Authorized records could not be loaded.',
               loading: false,
             }
           }
+          if (active && requestSeq === requestSeqRef.current) {
+            if (!entry.error) {
+              grouped[entry.source.table] = entry.rows
+              onRowsLoadedRef.current?.({ ...grouped })
+            }
+            setResults((current) => {
+              const base = current.length === uniqueItems.length
+                ? [...current]
+                : uniqueItems.map((item) => ({ source: item, rows: [], loading: true }))
+              base[index] = entry
+              return base
+            })
+          }
+          return entry
         }))
         if (active && requestSeq === requestSeqRef.current) {
           hasLoadedRef.current = true
-          setResults(next)
+          setResults(settled)
           if (onRowsLoadedRef.current) {
-            const grouped: Record<string, Record<string, unknown>[]> = {}
-            for (const entry of next) {
-              if (!entry.error) grouped[entry.source.table] = entry.rows
+            const finalGrouped: Record<string, Record<string, unknown>[]> = {}
+            for (const entry of settled) {
+              if (!entry.error) finalGrouped[entry.source.table] = entry.rows
             }
-            onRowsLoadedRef.current(grouped)
+            onRowsLoadedRef.current(finalGrouped)
           }
         }
       } catch (error) {

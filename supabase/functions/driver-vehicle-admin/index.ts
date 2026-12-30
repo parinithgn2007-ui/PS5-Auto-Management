@@ -1,12 +1,35 @@
 import { authenticateRequest, requireRole, AuthError } from '../_shared/supabase.ts'
 import { jsonResponse, readJson, requiredString, requiredUuid, safeRpcError, serve } from '../_shared/http.ts'
+import {
+  dispatchVerificationApprovalNotifications,
+  listVerificationEmailDeliveries,
+  retryVerificationEmailNotification,
+  type VerificationEmailDeliverySummary,
+} from '../_shared/notifications.ts'
 import { enforceRateLimit } from '../_shared/rate-limit.ts'
+
+const ALLOWED_DEMO_PRESENCE_HOST = 'litpowfnuuxvriwcculs.supabase.co'
+
+function assertDemoPresenceTestEnvironment(): void {
+  const supabaseUrl = (Deno.env.get('SUPABASE_URL') ?? '').trim()
+  try {
+    const parsed = new URL(supabaseUrl)
+    const host = parsed.hostname.toLowerCase()
+    if (host === ALLOWED_DEMO_PRESENCE_HOST || host === 'localhost' || host === '127.0.0.1') {
+      return
+    }
+  } catch {
+    // Reject invalid/unverified URLs fail-closed below.
+  }
+  throw new AuthError('DEMO ONLINE mode is disabled outside the dedicated test project', 403)
+}
 
 interface Body {
   action?: unknown
   driverId?: unknown
   vehicleId?: unknown
   documentId?: unknown
+  notificationId?: unknown
   decision?: unknown
   remarks?: unknown
   reason?: unknown
@@ -45,8 +68,27 @@ serve(async (request) => {
   const action = requiredString(body.action, 'action', 50)
   const id = context.user.id
   let result: { data: unknown; error: unknown }
+  let emailDelivery: VerificationEmailDeliverySummary | null = null
 
   switch (action) {
+    case 'admin_list_verification_emails': {
+      requireRole(context, ['admin'])
+      await enforceRateLimit(context, 'admin_verification')
+      const deliveries = await listVerificationEmailDeliveries(context.db)
+      return jsonResponse(request, 200, { ok: true, deliveries })
+    }
+    case 'admin_retry_verification_email': {
+      requireRole(context, ['admin'])
+      await enforceRateLimit(context, 'admin_verification')
+      const notificationId = requiredUuid(body.notificationId, 'notificationId')
+      let delivery: VerificationEmailDeliverySummary
+      try {
+        delivery = await retryVerificationEmailNotification(context.db, notificationId)
+      } catch (error) {
+        throw new AuthError(error instanceof Error ? error.message : 'Unable to retry verification email', 400)
+      }
+      return jsonResponse(request, 200, { ok: true, emailDelivery: delivery })
+    }
     case 'police_review_driver':
       requireRole(context, ['police'])
       await enforceRateLimit(context, 'driver_review')
@@ -63,22 +105,101 @@ serve(async (request) => {
         p_remarks: optionalText(body.remarks),
       })
       break
-    case 'admin_verify_driver':
+    case 'admin_verify_driver': {
       requireRole(context, ['admin'])
       await enforceRateLimit(context, 'admin_verification')
+      const decision = requiredString(body.decision, 'decision', 16)
+      const driverId = requiredUuid(body.driverId, 'driverId')
       result = await context.db.rpc('admin_review_driver', {
-        p_admin_user_id: id, p_driver_id: requiredUuid(body.driverId, 'driverId'),
-        p_decision: requiredString(body.decision, 'decision', 16), p_remarks: optionalText(body.remarks),
+        p_admin_user_id: id, p_driver_id: driverId,
+        p_decision: decision, p_remarks: optionalText(body.remarks),
       })
+      if (result.error) safeRpcError(result.error, action)
+      const driverRow = result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : null
+      if (decision === 'approve' && driverRow?.status === 'active') {
+        try {
+          emailDelivery = await dispatchVerificationApprovalNotifications(context.db, {
+            kind: 'driver',
+            driverId: typeof driverRow.id === 'string' ? driverRow.id : driverId,
+            driverUserId: typeof driverRow.user_id === 'string' ? driverRow.user_id : null,
+            status: 'active',
+          })
+        } catch (error) {
+          console.error('PS-5 driver approval notification error', {
+            driverId,
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          })
+          emailDelivery = {
+            notificationId: '',
+            kind: 'driver',
+            entityType: 'drivers',
+            entityId: typeof driverRow.id === 'string' ? driverRow.id : driverId,
+            status: 'failed',
+            alreadySent: false,
+            attemptCount: 0,
+            providerName: null,
+            providerReference: null,
+            lastErrorCode: 'notification_dispatch_error',
+            recipientName: 'Driver',
+            recipientEmailMasked: null,
+            vehicleRegistrationNumber: null,
+            attemptedAt: null,
+            deliveredAt: null,
+            nextAttemptAt: null,
+            createdAt: null,
+          }
+        }
+      }
       break
-    case 'admin_verify_vehicle':
+    }
+    case 'admin_verify_vehicle': {
       requireRole(context, ['admin'])
       await enforceRateLimit(context, 'admin_verification')
+      const decision = requiredString(body.decision, 'decision', 16)
+      const vehicleId = requiredUuid(body.vehicleId, 'vehicleId')
       result = await context.db.rpc('admin_review_vehicle', {
-        p_admin_user_id: id, p_vehicle_id: requiredUuid(body.vehicleId, 'vehicleId'),
-        p_decision: requiredString(body.decision, 'decision', 16), p_remarks: optionalText(body.remarks),
+        p_admin_user_id: id, p_vehicle_id: vehicleId,
+        p_decision: decision, p_remarks: optionalText(body.remarks),
       })
+      if (result.error) safeRpcError(result.error, action)
+      const vehicleRow = result.data && typeof result.data === 'object' ? result.data as Record<string, unknown> : null
+      if (decision === 'approve' && vehicleRow?.status === 'active') {
+        try {
+          emailDelivery = await dispatchVerificationApprovalNotifications(context.db, {
+            kind: 'vehicle',
+            vehicleId: typeof vehicleRow.id === 'string' ? vehicleRow.id : vehicleId,
+            submittedByUserId: typeof vehicleRow.submitted_by === 'string' ? vehicleRow.submitted_by : null,
+            registrationNumber: typeof vehicleRow.registration_number === 'string' ? vehicleRow.registration_number : null,
+            status: 'active',
+          })
+        } catch (error) {
+          console.error('PS-5 vehicle approval notification error', {
+            vehicleId,
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          })
+          emailDelivery = {
+            notificationId: '',
+            kind: 'vehicle',
+            entityType: 'vehicles',
+            entityId: typeof vehicleRow.id === 'string' ? vehicleRow.id : vehicleId,
+            status: 'failed',
+            alreadySent: false,
+            attemptCount: 0,
+            providerName: null,
+            providerReference: null,
+            lastErrorCode: 'notification_dispatch_error',
+            recipientName: 'Driver',
+            recipientEmailMasked: null,
+            vehicleRegistrationNumber: typeof vehicleRow.registration_number === 'string' ? vehicleRow.registration_number : null,
+            attemptedAt: null,
+            deliveredAt: null,
+            nextAttemptAt: null,
+            createdAt: null,
+          }
+        }
+      }
       break
+    }
     case 'police_review_driver_document':
       requireRole(context, ['police'])
       await enforceRateLimit(context, 'document_review')
@@ -112,6 +233,16 @@ serve(async (request) => {
         p_is_online: body.online,
         p_latitude: body.online ? coordinate(body.latitude, -90, 90) : null,
         p_longitude: body.online ? coordinate(body.longitude, -180, 180) : null,
+      })
+      break
+    case 'driver_demo_presence':
+      requireRole(context, ['driver'])
+      assertDemoPresenceTestEnvironment()
+      await enforceRateLimit(context, 'driver_presence')
+      if (typeof body.online !== 'boolean') throw new AuthError('online must be a boolean', 400)
+      result = await context.db.rpc('set_driver_demo_presence', {
+        p_driver_user_id: id,
+        p_is_online: body.online,
       })
       break
     case 'driver_register_profile':
@@ -165,5 +296,9 @@ serve(async (request) => {
       return jsonResponse(request, 400, { error: 'Unsupported operation' })
   }
   if (result.error) safeRpcError(result.error, action)
-  return jsonResponse(request, 200, { ok: true, result: result.data })
+  return jsonResponse(request, 200, {
+    ok: true,
+    result: result.data,
+    ...(emailDelivery ? { emailDelivery } : {}),
+  })
 })

@@ -98,15 +98,52 @@ serve(async (request) => {
       if (result.error) safeRpcError(result.error, 'police_update_assigned_grievance')
       return jsonResponse(request, 200, { ok: true, grievance: result.data })
 
-    case 'update_assigned_emergency':
+    case 'list_assigned_emergency_notes': {
       await enforceRateLimit(context, 'driver_review')
+      const { data: assignedReports, error: assignedError } = await context.db
+        .from('emergency_reports')
+        .select('id')
+        .eq('assigned_responder_id', officerId)
+      if (assignedError) throw new AuthError('Unable to check assigned emergencies', 503)
+      const assignedIds = (assignedReports ?? []).map((r) => String(r.id))
+      if (!assignedIds.length) {
+        return jsonResponse(request, 200, { ok: true, notes: [] })
+      }
+      const { data: noteRows, error: notesError } = await context.db
+        .from('audit_logs')
+        .select('id, actor_user_id, actor_role, action, entity_id, after_data, created_at')
+        .eq('entity_type', 'emergency_reports')
+        .in('entity_id', assignedIds)
+        .in('action', ['emergency.updated', 'emergency.response_note'])
+        .order('created_at', { ascending: false })
+        .limit(50)
+      if (notesError) throw new AuthError('Unable to load emergency notes', 503)
+      return jsonResponse(request, 200, { ok: true, notes: noteRows ?? [] })
+    }
+
+    case 'update_assigned_emergency': {
+      await enforceRateLimit(context, 'driver_review')
+      const emergencyId = requiredUuid(body.emergencyId, 'emergencyId')
+      const nextStatus = requiredString(body.status, 'status', 32)
+      const noteText = optionalText(body.note, 2000)
       result = await context.db.rpc('police_update_assigned_emergency', {
         p_officer_user_id: officerId,
-        p_emergency_id: requiredUuid(body.emergencyId, 'emergencyId'),
-        p_status: requiredString(body.status, 'status', 32),
+        p_emergency_id: emergencyId,
+        p_status: nextStatus,
       })
       if (result.error) safeRpcError(result.error, 'police_update_assigned_emergency')
+      if (noteText) {
+        await context.db.from('audit_logs').insert({
+          actor_user_id: officerId,
+          actor_role: 'police',
+          action: 'emergency.response_note',
+          entity_type: 'emergency_reports',
+          entity_id: emergencyId,
+          after_data: { status: nextStatus, assigned_responder_id: officerId, note: noteText },
+        })
+      }
       return jsonResponse(request, 200, { ok: true, emergency: result.data })
+    }
 
     default:
       return jsonResponse(request, 400, { error: 'Unsupported operation' })

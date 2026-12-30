@@ -2,6 +2,7 @@ import { authenticateRequest, requireRole } from '../_shared/supabase.ts'
 import { AuthError, jsonResponse, readJson, requiredString, requiredUuid, safeRpcError, serve } from '../_shared/http.ts'
 import { enforceRateLimit } from '../_shared/rate-limit.ts'
 import { randomOpaqueToken, sha256Bytea } from '../_shared/crypto.ts'
+import { normalizeRpcQrPayload, parsePermitTimestamp } from '../_shared/qr-verification.ts'
 
 interface Body {
   action?: unknown
@@ -23,18 +24,21 @@ serve(async (request) => {
   if (action === 'request_permit') {
     requireRole(context, ['driver'])
     await enforceRateLimit(context, 'permit_request')
-    const validFromText = requiredString(body.validFrom, 'validFrom', 40)
-    const validUntilText = requiredString(body.validUntil, 'validUntil', 40)
-    const validFrom = new Date(validFromText)
-    const validUntil = new Date(validUntilText)
-    if (!Number.isFinite(validFrom.getTime()) || !Number.isFinite(validUntil.getTime())) {
-      throw new AuthError('Permit validity timestamps are invalid', 400)
+    const validFromText = requiredString(body.validFrom, 'validFrom', 64)
+    const validUntilText = requiredString(body.validUntil, 'validUntil', 64)
+    const validFrom = parsePermitTimestamp(validFromText, 'start')
+    const validUntil = parsePermitTimestamp(validUntilText, 'end')
+    if (!validFrom.ok || !validUntil.ok) {
+      throw new AuthError('Permit validity timestamps are invalid. Select a valid date and time in Asia/Kolkata (e.g. 2026-12-30T22:00:00+05:30).', 400)
+    }
+    if (validUntil.ms <= validFrom.ms) {
+      throw new AuthError('Permit valid-until timestamp must be after valid-from timestamp', 400)
     }
     const { data, error } = await context.db.rpc('submit_driver_night_permit_request', {
       p_driver_user_id: context.user.id,
       p_vehicle_id: requiredUuid(body.vehicleId, 'vehicleId'),
-      p_valid_from: validFrom.toISOString(),
-      p_valid_until: validUntil.toISOString(),
+      p_valid_from: validFrom.iso,
+      p_valid_until: validUntil.iso,
       p_purpose: requiredString(body.purpose, 'purpose', 1000),
     })
     if (error) safeRpcError(error, 'submit_driver_night_permit_request')
@@ -99,7 +103,7 @@ serve(async (request) => {
       p_officer_user_id: context.user.id,
     })
     if (error) safeRpcError(error, 'verify_driver_qr_details')
-    const details = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+    const details = normalizeRpcQrPayload(data)
     return jsonResponse(request, 200, { ok: true, result: details.result ?? 'invalid', details })
   }
 
@@ -117,7 +121,7 @@ serve(async (request) => {
       p_booking_id: bookingId,
     })
     if (error) safeRpcError(error, 'verify_passenger_driver_qr')
-    const details = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
+    const details = normalizeRpcQrPayload(data)
     return jsonResponse(request, 200, { ok: true, result: details.result ?? 'invalid', details })
   }
 
