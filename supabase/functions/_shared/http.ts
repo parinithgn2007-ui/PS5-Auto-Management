@@ -6,7 +6,7 @@ export function corsHeaders(request: Request): HeadersInit {
   const configured = Deno.env.get('PS5_ALLOWED_ORIGINS')?.split(',').map((value) => value.trim()).filter(Boolean) ?? []
   // Local Vite development is explicitly allowed; production origins must be
   // listed in PS5_ALLOWED_ORIGINS. Never reflect arbitrary request origins.
-  const localDevelopmentOrigin = /^https?:\\/\\/(localhost|127\\.0\\.0\\.1):5173$/.test(origin)
+  const localDevelopmentOrigin = origin.startsWith('http://localhost:5173') || origin.startsWith('http://127.0.0.1:5173') || origin.startsWith('https://localhost:5173') || origin.startsWith('https://127.0.0.1:5173')
   const allowedOrigin = origin && (configured.includes(origin) || localDevelopmentOrigin) ? origin : ''
   return {
     ...(allowedOrigin ? { 'Access-Control-Allow-Origin': allowedOrigin, Vary: 'Origin' } : {}),
