@@ -2,13 +2,17 @@ import { AuthError } from './supabase.ts'
 export { AuthError } from './supabase.ts'
 
 export function corsHeaders(request: Request): HeadersInit {
-  const origin = request.headers.get('origin')
+  const origin = request.headers.get('origin') ?? ''
   const configured = Deno.env.get('PS5_ALLOWED_ORIGINS')?.split(',').map((value) => value.trim()).filter(Boolean) ?? []
-  const allowedOrigin = origin && configured.includes(origin) ? origin : ''
+  // Local Vite development is explicitly allowed; production origins must be
+  // listed in PS5_ALLOWED_ORIGINS. Never reflect arbitrary request origins.
+  const localDevelopmentOrigin = /^https?:\\/\\/(localhost|127\\.0\\.0\\.1):5173$/.test(origin)
+  const allowedOrigin = origin && (configured.includes(origin) || localDevelopmentOrigin) ? origin : ''
   return {
     ...(allowedOrigin ? { 'Access-Control-Allow-Origin': allowedOrigin, Vary: 'Origin' } : {}),
-    'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info, x-razorpay-signature, x-razorpay-event-id, x-ps5-worker-secret',
+    'Access-Control-Allow-Headers': 'authorization, apikey, content-type, x-client-info, x-supabase-api-version, x-razorpay-signature, x-razorpay-event-id, x-ps5-worker-secret',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Max-Age': '600',
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
   }
