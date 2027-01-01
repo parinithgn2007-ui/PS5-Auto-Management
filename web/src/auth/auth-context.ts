@@ -21,6 +21,7 @@ export interface AuthActionResult {
 export interface AuthContextValue extends AuthState {
   signIn: (email: string, password: string) => Promise<void>
   signUp: (input: SignUpInput) => Promise<AuthActionResult>
+  resendSignupConfirmation: (email: string) => Promise<AuthActionResult>
   resetPassword: (email: string) => Promise<AuthActionResult>
   updatePassword: (newPassword: string) => Promise<AuthActionResult>
   signOut: () => Promise<void>
