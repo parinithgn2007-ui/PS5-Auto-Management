@@ -5,13 +5,15 @@ import { validateEmail } from '../auth/auth-validation'
 import { ConfigurationState, IdentityState, LoadingState } from '../components/common/StateViews'
 
 export function LoginPage() {
-  const { user, role, loading, passwordRecovery, configurationError, identityIssue, identityError, refreshIdentity, signOut, signIn, authError, clearAuthError } = useAuth()
+  const { user, role, loading, passwordRecovery, configurationError, identityIssue, identityError, refreshIdentity, signOut, signIn, resendSignupConfirmation, authError, clearAuthError } = useAuth()
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [resending, setResending] = useState(false)
+  const [resendMessage, setResendMessage] = useState<string | null>(null)
 
   if (loading) return <LoadingState />
   if (configurationError) return <ConfigurationState message={configurationError} />
@@ -42,6 +44,15 @@ export function LoginPage() {
   }
 
   const displayedError = localError || authError
+  const emailUnconfirmed = /email not confirmed/i.test(displayedError ?? '')
+
+  async function handleResendConfirmation() {
+    setResending(true)
+    setResendMessage(null)
+    const result = await resendSignupConfirmation(email)
+    setResendMessage(result.ok ? 'A fresh confirmation link has been sent. Check your inbox and spam folder.' : (result.error ?? 'Could not resend the email.'))
+    setResending(false)
+  }
 
   return (
     <main className="state-page">
@@ -51,6 +62,12 @@ export function LoginPage() {
         <h1>Sign in</h1>
         <p className="page-description">Use your authorized Passenger, Driver, Traffic Police, or Administrator account.</p>
         {displayedError && <p className="auth-error" role="alert">{displayedError}</p>}
+        {emailUnconfirmed && (
+          <button type="button" className="auth-text-link" disabled={resending || !email.trim()} onClick={() => void handleResendConfirmation()}>
+            {resending ? 'Sending…' : 'Resend confirmation email'}
+          </button>
+        )}
+        {resendMessage && <p className={resendMessage.startsWith('A fresh') ? 'auth-success' : 'auth-error'} role="status">{resendMessage}</p>}
         <label>
           Email
           <input
