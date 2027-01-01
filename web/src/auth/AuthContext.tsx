@@ -318,6 +318,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [loadIdentity])
 
+  const resendSignupConfirmation = useCallback(async (email: string): Promise<AuthActionResult> => {
+    setAuthError(null)
+    if (!supabase) {
+      const msg = supabaseConfigurationError ?? 'Supabase configuration is missing.'
+      setAuthError(msg)
+      return { ok: false, error: msg }
+    }
+    const normalizedEmail = email.trim().toLowerCase()
+    if (!normalizedEmail) {
+      const msg = 'Enter your registered email address first.'
+      setAuthError(msg)
+      return { ok: false, error: msg }
+    }
+    try {
+      const { error } = await supabase.auth.resend({ type: 'signup', email: normalizedEmail })
+      if (error) {
+        setAuthError(error.message)
+        return { ok: false, error: error.message }
+      }
+      return { ok: true }
+    } catch {
+      const msg = 'Could not resend the confirmation email. Wait a minute and try again.'
+      setAuthError(msg)
+      return { ok: false, error: msg }
+    }
+  }, [])
+
   const signUp = useCallback(async (input: SignUpInput): Promise<AuthActionResult> => {
     setAuthError(null)
     if (!supabase) {
@@ -458,8 +485,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [handleExpiredSession, loadIdentity])
 
   const value = useMemo(
-    () => ({ ...state, signIn, signUp, resetPassword, updatePassword, signOut, refreshIdentity, clearAuthError, authError }),
-    [state, signIn, signUp, resetPassword, updatePassword, signOut, refreshIdentity, clearAuthError, authError],
+    () => ({ ...state, signIn, signUp, resendSignupConfirmation, resetPassword, updatePassword, signOut, refreshIdentity, clearAuthError, authError }),
+    [state, signIn, signUp, resendSignupConfirmation, resetPassword, updatePassword, signOut, refreshIdentity, clearAuthError, authError],
   )
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }
