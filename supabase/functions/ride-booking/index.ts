@@ -5,7 +5,7 @@ import { getTrustedRoadRoute } from '../_shared/routing.ts'
 import { dispatchNext } from '../_shared/dispatch.ts'
 
 interface Point { latitude?: unknown; longitude?: unknown; label?: unknown }
-interface Body { pickup?: Point; dropoff?: Point; idempotencyKey?: unknown }
+interface Body { pickup?: Point; dropoff?: Point; idempotencyKey?: unknown; passengerCount?: unknown }
 
 function coordinate(value: unknown, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
@@ -42,7 +42,12 @@ serve(async (request) => {
     longitude: coordinate(body.dropoff.longitude, -180, 180),
   }
   const idempotencyKey = uuid(body.idempotencyKey)
+  const passengerCount = body.passengerCount === undefined ? 1 : body.passengerCount
+  if (typeof passengerCount !== 'number' || !Number.isInteger(passengerCount) || passengerCount < 1 || passengerCount > 3) {
+    throw new AuthError('Passenger count must be between 1 and 3', 400)
+  }
   const route = await getTrustedRoadRoute(pickup, dropoff)
+  if (Number(route.distanceKm) < 0.5) throw new AuthError('Ride booking distance must be at least 500 metres', 400)
   const { data: booking, error } = await context.db.rpc('create_ride_booking', {
     p_passenger_user_id: context.user.id,
     p_pickup_label: label(body.pickup.label),
@@ -55,6 +60,7 @@ serve(async (request) => {
     p_route_provider: route.provider,
     p_route_provider_reference: route.reference,
     p_idempotency_key: idempotencyKey,
+    p_passenger_count: passengerCount,
   })
   if (error) {
     const rpcInfo = extractRpcErrorDetails(error)
