@@ -1,6 +1,6 @@
 # PS-5 Supabase Edge Functions: Phase 5
 
-This document describes the repository implementation and the configuration needed for a **local, disposable** Supabase environment. No function or migration has been deployed or applied to the hosted project.
+This document describes the repository implementation and hosted Supabase configuration for the PS-5 project. The production Supabase project has 20 migrations applied and all 12 Edge Functions deployed and currently ACTIVE. Browser integration and end-to-end workflow verification are still pending; ACTIVE deployment status is not proof that every external integration works.
 
 ## Function endpoints
 
@@ -8,7 +8,7 @@ This document describes the repository implementation and the configuration need
 | --- | --- |
 | `driver-vehicle-admin` | Authenticated police driver/vehicle/document review; admin final driver/vehicle verification and vehicle assignment; driver availability. Database role is reloaded from `user_roles` for every request. |
 | `permit-qr` | Driver permit requests, police permit decisions and QR verification (police & passenger booking-bound). Requests bind the driver's active vehicle assignment. QR issuance fails closed until the pending issuer-role policy is configured. Tokens are opaque; only SHA-256 hashes are stored. |
-| `ride-booking` | Passenger booking. Route distance comes only from the configured trusted routing adapter; unavailable routing rejects the request and routes over 10 km are rejected. |
+| `ride-booking` | Passenger booking. Route distance comes only from the configured OpenRouteService Directions V2 GeoJSON endpoint; unavailable routing rejects the request and routes over 10 km are rejected. |
 | `ride-workflow` | Driver offer response, passenger offer confirmation/rejection, pre-confirmation cancellation, pickup OTP issuance/verification, and passenger-authorized assigned driver location lookup. Ride completion returns a pending-policy error. |
 | `payments` | Driver cash collection after a completed ride and passenger cash-payment disputes. UPI order creation returns a pending-policy error. |
 | `razorpay-webhook` | Public provider callback only. It verifies HMAC-SHA256 over the raw body using the webhook secret and deduplicates via the event ID. Only `payment.captured` and `payment.failed` update payment state. |
@@ -24,15 +24,15 @@ Shared code in `_shared/` handles authentication, database role lookup, rate lim
 
 Supabase supplies `SUPABASE_URL` and, on current runtimes, the JSON map `SUPABASE_SECRET_KEYS`; `_shared/supabase.ts` uses its `default` secret key. It accepts the legacy `SUPABASE_SERVICE_ROLE_KEY` runtime variable only as a compatibility fallback. Secret keys bypass RLS and must stay server-side. Do not put these values in React, Flutter, checked-in files, or logs. Supabase currently documents the legacy `service_role` key as deprecated in early 2027 and recommends project secret keys for backend code. ([Supabase API keys](https://supabase.com/docs/guides/getting-started/api-keys))
 
-Configure these values in the local function environment or Supabase secret store. The example values below are placeholders, not credentials:
+Configure these values in the Supabase secret store. The hosted project currently has `PS5_ROUTING_ENDPOINT`, `PS5_ROUTING_API_KEY`, `PS5_ROUTING_PROVIDER_NAME`, `PS5_OTP_HMAC_SECRET`, `PS5_WORKER_SECRET`, `PS5_WORKER_BATCH_SIZE`, and `PS5_RATE_LIMITS_JSON` configured. Secret values are intentionally not recorded here. The remaining settings below are pending unless explicitly stated otherwise:
 
 | Name | Purpose | Behaviour if absent |
 | --- | --- | --- |
 | `PS5_ALLOWED_ORIGINS` | Comma-separated exact web origins allowed by authenticated HTTP functions, for example `http://localhost:5173`. | Browser cross-origin requests are denied. Non-browser requests still require a verified bearer session. |
-| `PS5_RATE_LIMITS_JSON` | JSON map from operation to `{ "limit": integer, "window_seconds": integer }`. Include `driver_review`, `vehicle_review`, `admin_verification`, `vehicle_assignment`, `driver_presence`, `permit_request`, `permit_decision`, `qr_issue`, `qr_verify`, `ride_booking`, `offer_response`, `ride_cancel`, `pickup_otp_issue`, `pickup_otp_verify`, `cash_collection`, `payment_dispute`, `grievance_submit`, `emergency_report`, and `document_grant`. | A protected operation is disabled; no default policy values are invented here. |
+| `PS5_RATE_LIMITS_JSON` | JSON map from operation to `{ "limit": integer, "window_seconds": integer }`. Includes all 19 protected operations: `driver_review`, `vehicle_review`, `admin_verification`, `vehicle_assignment`, `driver_presence`, `permit_request`, `permit_decision`, `qr_issue`, `qr_verify`, `ride_booking`, `offer_response`, `ride_cancel`, `pickup_otp_issue`, `pickup_otp_verify`, `cash_collection`, `payment_dispute`, `grievance_submit`, `emergency_report`, and `document_grant`. | Configured in the hosted project with initial conservative per-user limits and 300-second windows. These are starting values, not load-tested capacity limits. |
 | `PS5_OTP_HMAC_SECRET` | High-entropy secret used to HMAC pickup OTPs before storing them. Use a randomly generated secret at least 32 characters long. | OTP issue and verify are disabled. |
-| `PS5_ROUTING_ENDPOINT` | HTTPS endpoint for a trusted road-routing adapter. The adapter accepts `{ origin:{latitude,longitude}, destination:{latitude,longitude}, units:"meters", route:"road" }` and returns `{ distanceMeters: integer, routeId?: string }`. | Booking is rejected for retry; no straight-line fallback is used. |
-| `PS5_ROUTING_API_KEY` | Bearer credential for the configured routing adapter. | Booking is rejected. |
+| `PS5_ROUTING_ENDPOINT` | OpenRouteService Directions V2 GeoJSON HTTPS endpoint, currently `https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson`. The function sends a POST with `Authorization: <API key>` (no `Bearer` prefix) and JSON `{ coordinates:[[originLongitude,originLatitude],[destinationLongitude,destinationLatitude]], units:"m" }`; it reads `features[0].properties.summary.distance` in metres. | Booking is rejected for retry; no straight-line fallback is used. |
+| `PS5_ROUTING_API_KEY` | OpenRouteService Basic API key sent in the `Authorization` header as required by the provider. | Booking is rejected. |
 | `PS5_ROUTING_PROVIDER_NAME` | Stable provider label persisted with the authoritative route. | Booking is rejected. |
 | `PS5_QR_ISSUER_ROLES` | Comma-separated issuer role allowlist (`admin`, `police`, `driver`). | QR issuance stays disabled because the issuer authority is pending approval. |
 | `PS5_DOCUMENT_GRANT_SECONDS` | Positive integer lifetime in seconds for one inspection-scoped document grant. | Police document access grant creation is disabled. The exact policy duration remains pending. |
@@ -42,7 +42,7 @@ Configure these values in the local function environment or Supabase secret stor
 
 Razorpay API credentials (`RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET`) are not consumed by this implementation because order creation is intentionally blocked by the unresolved fare-timing decision. Do not enable an order flow until that decision is approved.
 
-For local use, keep a private, untracked environment file outside source control and load its values into the Supabase CLI runtime. Do not paste secrets into command history. `supabase functions serve --env-file <path-to-private-env-file>` reads local function settings. `supabase secrets set --env-file ...` changes the selected hosted project and is not a local-only command; this project work has not run it or configured any secret. ([Supabase function secrets](https://supabase.com/docs/guides/functions/secrets))
+For local use, keep a private, untracked environment file outside source control and load its values into the Supabase CLI runtime. Do not paste secrets into command history. `supabase functions serve --env-file <path-to-private-env-file>` reads local function settings. `supabase secrets set --env-file ...` changes the selected hosted project. ([Supabase function secrets](https://supabase.com/docs/guides/functions/secrets))
 
 ## Local verification and deployment boundary
 
@@ -58,7 +58,7 @@ Then exercise positive and negative role cases, expiry boundaries, duplicate web
 
 `supabase/config.toml` requires JWT verification for user-facing functions. The webhook and scheduler disable platform JWT verification because they use provider HMAC and the separate worker secret respectively. Never call the worker from browser code.
 
-M1 was already recorded as applied before this implementation. No additional migration was applied, no function was deployed, no Edge Function secrets were configured, and no live Razorpay or routing request was made.
+Hosted deployment status: 20 migrations are applied and all 12 functions listed above are deployed and ACTIVE. The rate-limit, OTP HMAC, routing, and worker settings listed above have been added to the hosted secret store. No live Razorpay request has been made. The routing provider credentials are configured, but a live route request has not yet been validated end-to-end from the application.
 
 ## Deliberately blocked or pending
 
