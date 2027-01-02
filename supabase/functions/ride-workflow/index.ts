@@ -21,7 +21,7 @@ serve(async (request) => {
     await enforceRateLimit(context, 'offer_response')
 
     let bookingQuery = context.db.from('ride_bookings')
-      .select('id,status,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason,fare_policy_version,fare_snapshot,base_amount,surcharge_amount,final_fare,night_surcharge_applied')
+      .select('id,status,passenger_count,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason,fare_policy_version,fare_snapshot,base_amount,surcharge_amount,final_fare,night_surcharge_applied')
       .eq('passenger_user_id', context.user.id)
 
     if (bookingId) {
@@ -36,7 +36,7 @@ serve(async (request) => {
     let { data: booking, error: bookingError } = await bookingQuery.maybeSingle()
     if (!booking && !bookingId && !bookingError) {
       const latest = await context.db.from('ride_bookings')
-        .select('id,status,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason,fare_policy_version,fare_snapshot,base_amount,surcharge_amount,final_fare,night_surcharge_applied')
+        .select('id,status,passenger_count,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason,fare_policy_version,fare_snapshot,base_amount,surcharge_amount,final_fare,night_surcharge_applied')
         .eq('passenger_user_id', context.user.id)
         .order('requested_at', { ascending: false })
         .limit(1)
@@ -80,7 +80,7 @@ serve(async (request) => {
         await dispatchNext(context.db, expiredBookingId)
         const [refreshedBookingRes, refreshedOfferRes] = await Promise.all([
           context.db.from('ride_bookings')
-            .select('id,status,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason,fare_policy_version,fare_snapshot,base_amount,surcharge_amount,final_fare,night_surcharge_applied')
+            .select('id,status,passenger_count,pickup_label,dropoff_label,route_distance_km,requested_at,passenger_confirmed_at,ride_started_at,cancellation_reason,fare_policy_version,fare_snapshot,base_amount,surcharge_amount,final_fare,night_surcharge_applied')
             .eq('id', booking.id)
             .maybeSingle(),
           context.db.from('ride_offers')
@@ -104,10 +104,11 @@ serve(async (request) => {
     const distKm = Number(booking.route_distance_km ?? snap.route_distance_km ?? 0)
     const snapBaseFare = Number(snap.base_fare_inr ?? 40)
     const snapIncludedKm = Number(snap.included_distance_km ?? 1.5)
-    const snapSurchargePct = Number(snap.night_surcharge_percent ?? 30)
-    const estDayBase = Number.isFinite(distKm) && distKm > 0 && Number.isFinite(snapBaseFare) && Number.isFinite(snapIncludedKm) && snapIncludedKm > 0
-      ? round2(distKm <= snapIncludedKm ? snapBaseFare : (snapBaseFare + ((distKm - snapIncludedKm) * snapBaseFare) / snapIncludedKm))
-      : null
+    const snapSurchargePct = Number(snap.night_surcharge_percent ?? 25)
+    const passengerCount = Number(booking.passenger_count ?? snap.passenger_count ?? 1)
+    const distanceFare = Number.isFinite(distKm) && Number.isFinite(snapBaseFare) && Number.isFinite(snapIncludedKm) && snapIncludedKm > 0
+      ? (distKm * snapBaseFare) / snapIncludedKm : null
+    const estDayBase = distanceFare === null ? null : round2(Math.max(25, distanceFare) + (distanceFare < 25 && passengerCount === 3 ? 15 : 0))
     const nowIso = new Date().toISOString()
     const currentNightWindow = isIstNightWindow(booking.ride_started_at || nowIso)
     const isAuthoritativeFare = booking.final_fare !== null && booking.final_fare !== undefined
@@ -125,7 +126,7 @@ serve(async (request) => {
       currency: 'INR',
       note: isAuthoritativeFare
         ? 'Calculated and locked at server-recorded ride start in Asia/Kolkata.'
-        : 'Base estimate from district fare snapshot. Authoritative final fare and any 30% night surcharge (10 PM – 6 AM IST) lock only at server ride start.',
+        : 'Base estimate from district fare snapshot. Authoritative final fare and any 25% night surcharge (9 PM – 6 AM IST) lock only at server ride start.',
     }
 
     let assignment: Record<string, unknown> | null = null
@@ -249,6 +250,7 @@ serve(async (request) => {
         pickupLabel: booking.pickup_label,
         dropoffLabel: booking.dropoff_label,
         routeDistanceKm: booking.route_distance_km,
+        passengerCount: booking.passenger_count ?? 1,
         requestedAt: booking.requested_at,
         passengerConfirmedAt: booking.passenger_confirmed_at,
         rideStartedAt: booking.ride_started_at,
