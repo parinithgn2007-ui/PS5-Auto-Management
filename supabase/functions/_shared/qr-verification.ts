@@ -424,7 +424,7 @@ export function isIstNightWindow(isoTimestamp: string): boolean {
     hour12: false,
   }).format(new Date(ms))
   const hour = Number(hourStr) % 24
-  return hour >= 22 || hour < 6
+  return hour >= 21 || hour < 6
 }
 
 export interface PassengerVerificationInput {
@@ -558,25 +558,25 @@ export function evaluatePassengerRideVerification(input: PassengerVerificationIn
       if (input.permit.status === 'revoked') {
         permitStatus = 'REVOKED'
         permitReason = nightWindowRequired
-          ? 'Night permit was revoked by traffic police and cannot be used for night rides (10:00 PM – 6:00 AM IST).'
+          ? 'Night permit was revoked by traffic police and cannot be used for night rides (9:00 PM – 6:00 AM IST).'
           : 'Night permit was revoked by traffic police (not required for daytime 6:00 AM – 10:00 PM IST rides).'
       } else if (input.permit.status === 'pending') {
         permitStatus = 'PENDING'
         permitReason = nightWindowRequired
-          ? 'Night permit is pending traffic police review and cannot be approved yet (10:00 PM – 6:00 AM IST).'
+          ? 'Night permit is pending traffic police review and cannot be approved yet (9:00 PM – 6:00 AM IST).'
           : 'Night permit application is pending review (not required for daytime 6:00 AM – 10:00 PM IST rides).'
       } else if (input.permit.status === 'expired' || (parsedUntil.ok && parsedUntil.ms <= refMs)) {
         permitStatus = 'EXPIRED'
         permitReason = nightWindowRequired
-          ? 'Night permit has expired in Asia/Kolkata and cannot be used between 10:00 PM and 6:00 AM IST.'
+          ? 'Night permit has expired in Asia/Kolkata and cannot be used between 9:00 PM and 6:00 AM IST.'
           : 'Previous night permit has expired (not required for daytime 6:00 AM – 10:00 PM IST rides).'
       } else if (input.permit.status === 'rejected' || !parsedFrom.ok || !parsedUntil.ok || parsedUntil.ms <= parsedFrom.ms) {
         if (nightWindowRequired) {
           permitStatus = 'EXPIRED'
           missing = true
           permitReason = input.permit.status === 'rejected'
-            ? 'Night permit application was rejected by traffic police for 10:00 PM – 6:00 AM IST operation.'
-            : 'Night permit validity dates are missing or invalid for 10:00 PM – 6:00 AM IST operation.'
+            ? 'Night permit application was rejected by traffic police for 9:00 PM – 6:00 AM IST operation.'
+            : 'Night permit validity dates are missing or invalid for 9:00 PM – 6:00 AM IST operation.'
         } else {
           permitStatus = 'NOT_REQUIRED'
           permitReason = 'Daytime hours (6:00 AM – 10:00 PM IST): night permit is not required.'
@@ -596,7 +596,7 @@ export function evaluatePassengerRideVerification(input: PassengerVerificationIn
     } else if (nightWindowRequired) {
       permitStatus = 'EXPIRED'
       missing = true
-      permitReason = 'Night permit missing — an approved night permit is mandatory between 10:00 PM and 6:00 AM IST.'
+      permitReason = 'Night permit missing — an approved night permit is mandatory between 9:00 PM and 6:00 AM IST.'
     } else {
       permitStatus = 'NOT_REQUIRED'
       permitReason = 'Daytime hours (6:00 AM – 10:00 PM IST): night permit is not required at this start time.'
@@ -618,7 +618,7 @@ export function evaluatePassengerRideVerification(input: PassengerVerificationIn
     blockReason = `Vehicle verification status is ${vehicleStatus} — confirmation is blocked.`
   } else if (nightWindowRequired && permitStatus !== 'APPROVED') {
     confirmationBlocked = true
-    blockReason = `Night permit status is ${permitStatus} during night hours (10:00 PM – 6:00 AM IST) — confirmation is blocked.`
+    blockReason = `Night permit status is ${permitStatus} during night hours (9:00 PM – 6:00 AM IST) — confirmation is blocked.`
   }
 
   return {
